@@ -170,16 +170,37 @@ class Terreno:
     def caminable(self, x: int, y: int) -> bool:
         return self.dentro(x, y) and self._c[y][x] != INF
 
-    def velocidad_en(self, x: float, y: float) -> float:
+    @property
+    def tope_segundos_celda(self) -> float:
+        """Tope de segundos por celda que el movimiento REAL puede llegar a tardar.
+
+        Es 4.0× el costo base (trepar cansa pero no es una tortuga). Vive acá porque es el
+        tope que aplica `velocidad_en`, o sea el que el motor usa de verdad para mover gente:
+        cualquier otra cuenta que quiera estimar un tiempo de marcha tiene que usar el mismo
+        o estima un mundo que no existe (ver `Simulacion._costo_ruta`).
+        """
+        return 4.0 * (self.tam_celda_m / VEL_CAMINAR_MPS)
+
+    def segundos_celda(self, x: int, y: int) -> float:
+        """Segundos que cuesta cruzar la celda, con el tope del movimiento real.
+
+        Devuelve `INF` si la celda es intransitable. Es la unidad con la que se puede sumar
+        un tiempo de marcha a lo largo de una ruta: `costo` crudo puede valer cientos de
+        segundos por celda, pero nadie tarda eso porque `velocidad_en` lo recorta.
+        """
         c = self._c[min(self.alto - 1, max(0, int(y)))][
             min(self.ancho - 1, max(0, int(x)))
         ]
         if c == INF or c <= 0:
+            return INF
+        return min(c, self.tope_segundos_celda)
+
+    def velocidad_en(self, x: float, y: float) -> float:
+        # `segundos_celda` ya está en segundos por celda y con el tope aplicado.
+        # Velocidad = 60 / segundos = celdas por minuto.
+        c = self.segundos_celda(int(x), int(y))
+        if c == INF:
             return 0.0
-        # c está en segundos por celda. Velocidad = 60 / c celdas por minuto.
-        # Tope de 4.0× el costo base (como antes): trepar cuesta cansa pero no es una tortuga.
-        tope = 4.0 * (self.tam_celda_m / VEL_CAMINAR_MPS)
-        c = min(c, tope)
         return 60.0 / c
 
     def humedad_aprox(self, x: int, y: int) -> float:

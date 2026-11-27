@@ -1,5 +1,18 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — El agua deja de volverse invisible con sed mortal
+
+### Arreglado
+- **`_costo_ruta` mide el tiempo real de marcha**: sumaba `Terreno.costo` en crudo, sin el tope que `velocidad_en` sí aplica al mover gente. En las cuatro posiciones de muerte del mundo `ssa` sobreestimaba el viaje entre 5 y 23 veces (12 celdas a 60 m daban 2.531 segundos cuando el movimiento real tarda 132). El tope pasa a tener una sola fuente, `Terreno.tope_segundos_celda`, y `velocidad_en` y `_costo_ruta` leen los mismos segundos por celda vía `Terreno.segundos_celda`.
+- **`_t_marcha_agua` es el tiempo que queda hasta morirse, no hasta tener sed**: medía sólo el plazo hasta `SED_CRITICO`, así que con la sed ya pasada valía exactamente 0. Con presupuesto 0 ninguna orilla pasaba el filtro de `agua_cercana` y el agua desaparecía de la percepción con sed entre 77,8 y 82,3 (por debajo de `SED_DESPIERTA`), que es un estado absorbente: lo único que baja la sed es beber. Ahora suma los dos tramos de las constantes de `_actualizar`: tiempo hasta la sed crítica más la salud restante dividida por `SALUD_BAJA_SED`.
+- **`SALUD_BAJA_SED` como constante única**: la pérdida de salud por sed crítica (0,3 por minuto) estaba inline en `_actualizar` y ahora alimenta también el presupuesto de marcha, así las dos cuentas no pueden separarse.
+
+### Verificación
+- `tests/test_agua_sed_critica.py` (19 tests): misma orilla con sed 0 y 100 y en todo el rango (55, 80, 89,9, 90, 95, 100) desde rutas de 12, 13, 14 y 17 celdas; el costo de ruta coincide celda por celda con `60/velocidad_en`; `velocidad_en` congelada contra la fórmula vieja; presupuesto exacto por tramos con sed bajo, igual y sobre el umbral crítico; salud reducida, agotada y negativa; ruta que no se alcanza antes de morir se sigue descartando; agua al lado se devuelve siempre.
+- Reproducción del defecto medida contra el commit base: rutas de 12 a 17 celdas con `_costo_ruta` de 10.126 a 26.392 segundos contra un presupuesto de 0 segundos, y `agua_cercana` devolviendo `None` con sed 100 donde con sed 0 devolvía orilla.
+- 458 tests pasan. Dos fallos y 13 errores de colección son previos al cambio e idénticos en el commit base (import roto `mundo_vivo.motor.generador`, y el test de 20 días que muere por `agotamiento`, no por sed).
+- No se tocaron las constantes fisiológicas, ni la traducción de acciones, ni la percepción, ni la exploración, ni la persistencia.
+
 ## Sin publicar — Circuito de supervivencia remoto (energía canónica + comida)
 
 ### Arreglado

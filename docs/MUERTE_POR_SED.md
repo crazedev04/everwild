@@ -73,16 +73,81 @@ Medido después del arreglo, con el mismo mundo `gaia`: de las decisiones con se
 apareció eligió `satisfy_sed` y la acción `beber`. Antes, de 484 decisiones con sed ≥ 80, **ninguna**
 había sido `beber`.
 
+## Segunda vuelta: la BFS sí estaba rota, y el agua se volvía invisible
+
+Hallazgo de campo del 27 de noviembre de 2026, mundo `ssa` (1024×1024, celdas de 5 m, cerebro
+cognitivo **remoto**, 12.535 minutos simulados). Los cuatro habitantes murieron de sed. Tres de
+ellos habían bebido 15 y 20 veces antes, así que el circuito de beber funcionaba: se rompió
+después. Esto cierra el punto «la BFS `agua_cercana` falla a 28 celdas» que quedaba abierto abajo.
+
+### Lo que se midió
+
+Cargando el mundo y preguntándole al motor desde la posición exacta de cada muerte:
+
+| | ruta real del A* | `_costo_ruta` decía | tiempo real con tope | sobreestima | el agua desaparecía con sed ≥ |
+|---|---|---|---|---|---|
+| Elena | 12 celdas (60 m) | 2.531 s | 132 s | 19× | 82,3 |
+| Leo | 17 celdas (85 m) | 4.004 s | 175 s | 23× | 77,8 |
+| Rafa | 17 celdas (85 m) | 3.766 s | 175 s | 22× | 78,5 |
+| Rita | 48 celdas (240 m) | 2.769 s | 543 s | 5× | 81,5 |
+
+Los cuatro murieron entre 60 y 240 metros de agua **con ruta válida**, encontrada por el A* en
+milisegundos. Y con `sed = 0` esa misma orilla aparecía en las cuatro posiciones.
+
+### Las dos cuentas que lo causaban
+
+**1. `_costo_ruta` sumaba el costo crudo.** `Terreno.costo` está en segundos por celda, pero sin
+tope: la tabla de pendiente puede dar 211 segundos para cruzar 5 metros. El movimiento real nunca
+tarda eso, porque `velocidad_en` le aplica un tope de 4× el costo base. Una cuenta estimaba el
+viaje en un mundo y la otra lo caminaba en otro.
+
+**2. `_t_marcha_agua` valía 0 con sed crítica.** Medía `(SED_CRITICO - sed) / SED_SUBE_MIN` y nada
+más, así que con la sed en 90 o más el presupuesto era exactamente cero. Con presupuesto cero
+ninguna orilla pasa el filtro `_costo_ruta(ruta) <= t_marcha` de `agua_cercana`, y la función
+devuelve `None` en los dos radios. El único camino que seguía funcionando era el atajo de
+`agua_adyacente` al principio: estar ya pegado a la orilla.
+
+Las dos juntas corrían el umbral de 90 a entre **77,8 y 82,3**, o sea por debajo de
+`SED_DESPIERTA`. Y es un **estado absorbente**: lo único que baja la sed es beber, así que una vez
+cruzado el umbral la muerte está garantizada (~333 minutos). Encima `simulacion.py:756` corta el
+camino de exploración en cada tick con sed ≥ 55, así que tampoco podían salir a buscarla. Doble
+cerradura.
+
+### Lo que se arregló
+
+- `Terreno.tope_segundos_celda` y `Terreno.segundos_celda`: el tope del movimiento real tiene una
+  sola fuente, y `velocidad_en` y `_costo_ruta` leen los mismos segundos por celda.
+- `_t_marcha_agua` suma los dos tramos reales de `_actualizar`: tiempo hasta `SED_CRITICO` más
+  `salud / SALUD_BAJA_SED`, que es cuando `_morir` de verdad. Con sed crítica y salud entera quedan
+  12.000 segundos de presupuesto; con la salud casi agotada quedan 3,6 y el agua lejana se sigue
+  descartando, que es lo correcto.
+- `SALUD_BAJA_SED` deja de estar inline en `_actualizar` y alimenta las dos cuentas.
+
+`tests/test_agua_sed_critica.py` falla si vuelve cualquiera de las dos.
+
+### Lo que esta vuelta NO tocó (a propósito)
+
+- El puente descarta `parameters.position` en `drink`/`eat` (`cerebro_cognitivo_remoto.py:319`): si
+  CE recuerda dónde está el agua y la manda, MV la tira y recalcula.
+- `simulacion.py:756` sigue cortando la exploración por sed aunque no se conozca agua.
+- `simulacion.py:727-730` borra el camino en cada tick con fuego a 500 m **sin** la excepción por
+  sed mortal que sí tiene `:753-755`.
+- En modo remoto `registrar_resultado` no llama a `_anotar_decision`: la tabla `decisiones` de
+  `ssa` quedó **vacía** con 508 decisiones tomadas. No hay rastro de qué decidió nadie.
+- Los diagnósticos `AGUA-CERCANA-NONE` y `SED-SIN-CAMINO` van a stderr sin captura: 0 apariciones
+  en `datos/logs/`. Lo que gritaba esto en vivo se tiraba a la nada.
+
 ## Lo que queda abierto
 
-- **La BFS `agua_cercana` falla a 28 celdas.** Dos muertos (h26, h27) estaban a 140 m del agua y
-  `agua_cercana` no la encontraba, con `r_agua_cerca` en 600 celdas. En un mapa donde sólo el 20% de
-  las celdas son caminables puede estar genuinamente bloqueada, pero hay que confirmarlo celda por
-  celda antes de darlo por bueno.
+- **El test de supervivencia de 20 días falla hoy, por `agotamiento`.**
+  `test_nadie_se_muere_de_sed_ni_de_hambre_en_veinte_dias` llega al final sin una sola muerte de sed
+  ni de hambre, pero no queda nadie vivo: los cuatro mueren con la energía en el piso y la sed en 30.
+  Es el mismo molde de bug que la sed, en otra necesidad, y falla igual antes y después de este
+  arreglo.
 - **Siguen muriéndose por otras causas.** Quitar el bloqueo de la sed no deja un mundo estable: hay
   que repetir esta misma medición para el hambre, el frío y la salud. La forma del bug —una
   necesidad crítica cuyas capacidades están todas bloqueadas por otra necesidad crítica— puede
   repetirse en cualquier par.
-- **Un test que mida la supervivencia.** Hoy nada falla si el mundo mata a todos. Haría falta una
-  prueba larga que corra un mundo unos días simulados y exija que la población no colapse; sería la
-  que hubiera cazado esto sin tener que mirar un mundo a mano.
+- **Un test de supervivencia largo y en escala real.** El de 20 días corre a 50 m por celda en un
+  mapa de 128². Las dos cuentas de esta segunda vuelta se disparaban por la pendiente a 5 m por
+  celda, que es la escala de los mundos nuevos y la que ningún test recorre todavía.

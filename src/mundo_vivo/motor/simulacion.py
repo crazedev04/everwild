@@ -47,7 +47,8 @@ PASO_MAX = 1.0  # minutos simulados por sub-paso
 SED_DESPIERTA = 80.0
 SED_SUBE_MIN = 0.11          # sed que sube por minuto despierto (fuente única; antes iba inline en _vida)
 SED_CRITICO = 90.0           # desde esta sed la salud empieza a bajar (fuente única; antes iba inline)
-MARGEN_MARCHA_AGUA = 0.6     # del tiempo disponible hasta la sed crítica, fracción usable para caminar al agua
+SALUD_BAJA_SED = 0.3         # salud que se pierde por minuto con la sed en crítico (fuente única; antes iba inline)
+MARGEN_MARCHA_AGUA = 0.6     # del tiempo que queda hasta morirse, fracción usable para caminar al agua
 
 
 class HabitanteSim:
@@ -472,21 +473,38 @@ class Simulacion(VidaMixin, EcologiaMixin, FrioMixin, ConservacionMixin, Aliment
         return None
 
     def _t_marcha_agua(self, h: HabitanteSim) -> float:
-        """Segundos de marcha que el habitante aguanta antes de que la sed llegue a `SED_CRITICO`.
+        """Segundos de marcha que el habitante aguanta ANTES DE MORIRSE, no antes de tener sed.
 
-        Sale del ritmo real de la sed (`SED_SUBE_MIN`) y del margen `MARGEN_MARCHA_AGUA`. Con sed baja
-        da un presupuesto enorme (agua lejana sigue siendo viable); con sed alta se achica y el agua
-        inalcanzable a tiempo se descarta. Justificado por las constantes de `_vida`, no arbitrario."""
-        falta = max(0.0, SED_CRITICO - float(h.sed))
-        minutos = falta / SED_SUBE_MIN
+        Antes esto medía el tiempo hasta `SED_CRITICO` y nada más, así que con la sed ya pasada
+        valía exactamente 0: ninguna orilla pasaba el filtro de `agua_cercana` y el agua
+        desaparecía de la percepción justo cuando era lo único que importaba. Es un estado
+        absorbente, porque lo único que baja la sed es beber (ver `docs/MUERTE_POR_SED.md`).
+
+        El plazo real sale de las mismas constantes de `_actualizar`, en dos tramos:
+          1. mientras la sed no llega a `SED_CRITICO` la salud no se toca: `(SED_CRITICO - sed) / SED_SUBE_MIN`.
+          2. desde ahí la salud baja `SALUD_BAJA_SED` por minuto hasta 0, que es cuando `_morir`: `salud / SALUD_BAJA_SED`.
+        Con sed crítica el primer tramo es 0 y queda el segundo, que es lo que estaba faltando.
+        `MARGEN_MARCHA_AGUA` deja margen para beber al llegar y para lo que la cuenta no mira
+        (hambre, frío, agotamiento, pelearse con un animal en el camino).
+        """
+        falta_sed = max(0.0, SED_CRITICO - float(h.sed))
+        minutos = falta_sed / SED_SUBE_MIN
+        minutos += max(0.0, float(h.salud)) / SALUD_BAJA_SED
         return minutos * 60.0 * MARGEN_MARCHA_AGUA
 
     def _costo_ruta(self, ruta) -> float:
-        """Tiempo de marcha (segundos) de una ruta: suma del costo por celda (bioma x pendiente x río)."""
+        """Tiempo de marcha (segundos) de una ruta, con el MISMO tope que usa el movimiento.
+
+        El costo crudo de `terreno.costo` no tiene tope, pero `velocidad_en` sí le aplica uno
+        (`Terreno.tope_segundos_celda`): nadie tarda 211 segundos en cruzar 5 metros aunque la
+        tabla de pendiente lo diga. Sumar el crudo sobreestimaba el viaje hasta 23 veces y hacía
+        descartar agua que estaba a 60 metros con ruta de 12 celdas. La fuente del tope es una
+        sola y es la del movimiento real.
+        """
         t = self.terreno
         total = 0.0
         for cx, cy in ruta:
-            total += float(t.costo[cy, cx])
+            total += t.segundos_celda(cx, cy)
         return total
 
     def buscar_agua_lejos(self, h: HabitanteSim) -> Optional[dict]:
@@ -699,7 +717,7 @@ class Simulacion(VidaMixin, EcologiaMixin, FrioMixin, ConservacionMixin, Aliment
         if self.modulo("frio"):
             self._aplicar_frio(h, paso, dormido)
         if h.sed >= SED_CRITICO:
-            h.salud -= 0.3 * paso
+            h.salud -= SALUD_BAJA_SED * paso
         if h.energia <= 5:
             h.salud -= 0.1 * paso
         if h.sed < 60 and h.energia > 30 and h.salud < 100 and not h.sin_regenerar:
