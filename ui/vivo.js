@@ -62,6 +62,7 @@
     desconectar();
     V.nombre = nombre; V.meta = meta; V.habs = {}; V.efectos = []; V.eventos = []; V.sel = null; V.estado = null;
     V.oscuro = null; V.ceniza = { canvas: null, v: -1, pedido: 0 }; V.nieve = { canvas: null, v: -1, pedido: 0 };
+    if (window.Shell) window.Shell.ponerMundo(nombre);
     $("feed").innerHTML = ""; $("ficha")._html = null; $("ficha").innerHTML = "<p class='nota'>Elegí a alguien de la lista o en el mapa para ver qué piensa, a quién quiere y qué recuerda.</p>";
     $("ficha-cab").classList.remove("visible"); $("habitantes")._ids = null; $("habitantes").innerHTML = ""; $("recetas")._html = null; $("fauna-lista")._html = null;
     conectar();
@@ -115,6 +116,7 @@
     switch (m.tipo) {
       case "hola":
         V.velocidades = m.velocidades; V.velocidad = m.velocidad;
+        V.cerebroNombre = m.cerebro;
         $("cerebro-txt").textContent = "Cerebro: " + m.cerebro;
         V.ajustes = m.ajustes; V.modulosDesc = m.modulos_desc; V.faunaCat = m.fauna_cat || []; armarModulos();
         armarVelocidades(); armarDimensiones(m.dimensiones, m.dimension); aplicarEstado(m.estado); break;
@@ -157,6 +159,8 @@
       if (o) Object.assign(o.d, { salud, sed, energia, hambre, temp, frio });
     }
     if (Date.now() - V.fichaT > 2000) { V.fichaT = Date.now(); listaHabitantes(); }
+    // El ecosistema se arma del mismo estado: clima, población y actividad agregada.
+    if (window.Shell) window.Shell.pintarEcosistema(V.estado);
     if (window.RenderIntegracion) RenderIntegracion.despachar(window.App, "alEstado", V.estado);   // puente E1 opt-in
     // Nieve y ceniza continuas desactivadas del loop activo para eliminar tirones de 4 MB en hilo principal
   }
@@ -195,6 +199,8 @@
   }
   function estadoCerebro(c) {
     if (!c) return;
+    // Se guarda entero: la ficha lo necesita para explicar por qué un panel está vacío.
+    V.cerebro = Object.assign({}, c, { nombre: c.nombre || V.cerebroNombre });
     V.pensando = c.llm_activo ? c.pensando : 0;
     $("cerebro-estado").textContent = !c.llm_activo ? "Modelo de lenguaje apagado: caminan con reglas simples."
       : !c.llm_disponible ? "⚠ No se pudo usar el modelo (" + (c.ultimo_error || "sin respuesta") + "). Siguen con reglas simples y reintenta solo."
@@ -225,7 +231,11 @@
     marcarVelocidad();
   }
   function marcarVelocidad() {
-    document.querySelectorAll("#velocidades button").forEach((b) => b.classList.toggle("primario", +b.dataset.v === V.velocidad));
+    document.querySelectorAll("#velocidades button").forEach((b) => {
+      const activa = +b.dataset.v === V.velocidad;
+      b.classList.toggle("primario", activa);
+      b.setAttribute("aria-pressed", activa ? "true" : "false");
+    });
     const lento = V.velocidad > 0 && V.velocidadReal < V.velocidad * 0.8;
     $("vel-real").textContent = V.velocidad === 0 ? "en pausa" : lento
       ? (V.pensando > 0 ? "esperando al modelo (va a ~" + Math.round(V.velocidadReal) + "×)" : "el motor llega a ~" + Math.round(V.velocidadReal) + "×") : "";
@@ -317,6 +327,8 @@
   async function elegir(id) {
     V.sel = id; listaHabitantes();
     $("ficha-cab").classList.add("visible");
+    // La ficha es contextual: elegir a alguien abre su cajón, y sólo entonces.
+    if (window.Shell) window.Shell.ir("habitante", true);
     if (V.pedirRender) V.pedirRender();   // anillo de selección en el lienzo
     await refrescarFicha();
   }
@@ -342,6 +354,9 @@
         f.temperamento || ""].filter(Boolean).join(" · ");
       $("fc-acc").textContent = f.causa_muerte ? "Murió por: " + f.causa_muerte : hb ? accionTxt(hb.d) + (hb.d.temp != null ? " · " + Math.round(hb.d.temp) + " °C" + (hb.d.frio > 0.3 ? " · pasando frío" : "") : "") : "";
       const set = (id, v) => { $(id).style.width = Math.max(0, Math.min(100, v)) + "%"; };
+      // De un muerto no hay telemetría nueva: dejar las barras con el último valor
+      // leído mostraba "Agua: lleno" en alguien que murió de sed.
+      $("ficha-cab").classList.toggle("muerto", !vivo);
       if (hb && hb.d.vivo) { set("fc-b-salud", hb.d.salud); set("fc-b-agua", 100 - hb.d.sed); set("fc-b-energia", hb.d.energia);
         set("fc-b-comida", hb.d.hambre == null ? 100 : 100 - hb.d.hambre); }
 
@@ -370,21 +385,36 @@
       const NOM_LUG = { agua: "💧 Agua", peligro: "⚠ Peligro", comida: "🍖 Buena caza", refugio: "🏕 Refugio", hogar: "🏠 Hogar" };
       const lug = Object.entries(f.lugares || {}).filter(([, l]) => l.length).map(([k, l]) => "<div class='rel'><b>" + (NOM_LUG[k] || esc(k)) + "</b>" +
         l.map((p) => "<span class='suave'>(" + Math.round(p[0]) + ", " + Math.round(p[1]) + ")" + (p[3] && k !== "agua" ? " · " + esc(p[3]) : "") + (p[4] > 1 ? " · " + p[4] + " veces" : "") + "</span>").join("") + "</div>").join("");
+      // Un dato que falta se explica, no se disfraza de "todavía nada": el vacío de
+      // pensamientos puede significar "cerebro remoto que no registra", y eso hay que decirlo.
+      const U = window.ShellUtil || {};
+      const porque = (texto) => "<ul class='lista'><li class='vacia porque'>" + esc(texto) + "</li></ul>";
+      const sinPens = U.motivoSinPensamientos ? U.motivoSinPensamientos(V.cerebro, pens.length) : null;
+      const sinApr = U.motivoSinAprendizajes ? U.motivoSinAprendizajes(V.cerebro, f.edad_dias, apr.length) : null;
+      const grupo = (t) => "<div class='grupo-ficha'>" + t + "</div>";
+      // Orden del rediseño: identidad → vitales (en la cabecera) → mente → relaciones → historia.
       poner($("ficha"),
         (datos ? "<div class='ficha-datos'>" + datos + "</div>" : "") +
-        (plan.length ? "<div class='ficha-datos'><div>Se propone: <b>" + plan.map(esc).join(" · ") + "</b></div></div>" : "") +
         (vivo ? "<div class='acciones-ficha'>" +
           "<button id='fc-btn-curar' title='Restablecer salud, energía y saciar sed'>✨ Curar milagrosamente</button>" +
           "<button id='fc-btn-romper' title='Desvincular de su familia para destrabar reproducción sin consanguinidad'>💔 Destrabar linaje</button>" +
           "</div>" : "") +
-        seccion("f-apr", "Lo que aprendió", apr.length, li(apr, (a) => "<li>" + hora(a.t_min) + esc(a.contenido) + "</li>", "Todavía no reflexionó (lo hace una vez por día)."), true) +
-        seccion("f-lug", "Lugares que recuerda", null, lug || "<p class='nota'>Ninguno todavía.</p>", false) +
-        seccion("f-pens", "Lo que pensó", pens.length, li(pens, (p) => "<li>" + hora(p.t_min) + esc(p.texto) + "</li>", "Todavía nada (modelo apagado o sin respuestas)."), true) +
-        seccion("f-rel", "Relaciones", (f.relaciones || []).length, rel || "<p class='nota'>Todavía ninguna.</p>", false) +
+        grupo("Mente") +
+        (plan.length
+          ? "<div class='ficha-datos'><div>Se propone: <b>" + plan.map(esc).join(" · ") + "</b></div></div>"
+          : vivo ? "<div class='ficha-datos'><div class='suave'>No tiene un plan en curso ahora mismo.</div></div>" : "") +
+        seccion("f-pens", "Lo que pensó", pens.length,
+          sinPens ? porque(sinPens) : li(pens, (p) => "<li>" + hora(p.t_min) + esc(p.texto) + "</li>", ""), true) +
+        seccion("f-apr", "Lo que aprendió", apr.length,
+          sinApr ? porque(sinApr) : li(apr, (a) => "<li>" + hora(a.t_min) + esc(a.contenido) + "</li>", ""), true) +
+        seccion("f-hab", "Lo que aprendió por experiencia", null, habito, false) +
+        seccion("f-car", "Carácter (heredado y actual)", null, rasgos || "<p class='nota'>Sin datos de genoma.</p>", false) +
+        grupo("Relaciones") +
+        seccion("f-rel", "Vínculos", (f.relaciones || []).length, rel || "<p class='nota'>Todavía ninguno.</p>", true) +
+        grupo("Historia") +
         seccion("f-mem", "Recuerdos", mem.length, li(mem, (m) => "<li>" + hora(m.t_min) + esc(m.contenido) + (m.veces > 1 ? " <span class='suave'>(×" + m.veces + ")</span>" : "") + "</li>", "Todavía ninguno."), false) +
         seccion("f-evs", "Últimos sucesos", evs.length, li(evs, (e) => "<li>" + hora(e.t_min) + esc(e.texto) + "</li>", "Nada aún."), false) +
-        seccion("f-hab", "Lo que aprendió por experiencia", null, habito, false) +
-        seccion("f-car", "Carácter (heredado y actual)", null, rasgos || "<p class='nota'>Sin datos.</p>", false));
+        seccion("f-lug", "Lugares que recuerda", null, lug || "<p class='nota'>Ninguno todavía.</p>", false));
 
       const bCurar = $("fc-btn-curar");
       if (bCurar) bCurar.onclick = () => enviar({ cmd: "curar", id: id });
@@ -412,7 +442,7 @@
       const sab = r.existentes.filter((e) => e.descubierta), nuevas = r.existentes.filter((e) => !e.descubierta);
       const nSabe = r.inventadas.length + sab.length;        // lo que esta gente sabe hacer, en la pestaña
       $("tab-n-recetas").textContent = nSabe ? String(nSabe) : "";
-      const formula = (e) => "<div class='formula'>" + e.ingredientes.map((i) => "<span class='chip'>" + esc(i) + "</span>").join("+") + "→<span class='chip prop'>" + esc(NOM_PROP[e.propiedad] || e.propiedad) + "</span></div>";
+      const formula = (e) => "<div class='formula'>" + e.ingredientes.map((i) => "<span class='chip-mat'>" + esc(i) + "</span>").join("+") + "→<span class='chip-mat prop'>" + esc(NOM_PROP[e.propiedad] || e.propiedad) + "</span></div>";
       const quien = (e) => e.por ? "<div class='quien'>" + esc(e.por) + " · " + textoHora(e.t_min) + " · la saben " + e.saben + "</div>" : "";
       const tarj = (e, cls) => "<div class='receta" + (cls ? " " + cls : "") + "'><b>" + esc(e.nombre) + "</b>" + formula(e) + quien(e) + "</div>";
       poner($("recetas"),
@@ -445,7 +475,6 @@
     try {
       const r = await (await fetch("/api/mundos/" + n + "/era")).json();
       if (n !== V.nombre) return;   // cambió el mundo: no actualizar la era vieja
-      $("era-barra").style.display = "block";
       $("era-nombre").textContent = "Era: " + r.era;
       $("era-fill").style.width = Math.round(r.progreso * 100) + "%";
       $("era-detalle").textContent = r.propiedades_descubiertas + " de " + r.propiedades_total + " propiedades descubiertas";
@@ -573,16 +602,16 @@
     }));
   }
   setInterval(() => { if (document.querySelector("#p-familias.visible")) pintarFamilias(); }, 4000);
-  function pestana(t) {
-    document.querySelectorAll("#tabs button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === t ? "true" : "false"));
-    document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("visible", p.id === "p-" + t));
-    try { localStorage.setItem("mv_tab", t); } catch (e) {}
-    if (t === "familias") pintarFamilias();
-    if (t === "recetas") refrescarRecetas();
+  // El caparazón (ui/shell.js) es dueño del riel y del cajón; acá sólo se reacciona
+  // a la pestaña que quedó visible para traer los datos que esa pestaña necesita.
+  if (window.Shell) {
+    window.Shell.alCambiarPestana = (t) => {
+      if (t === "familias") pintarFamilias();
+      if (t === "recetas") refrescarRecetas();
+      if (t === "eco") window.Shell.pintarEcosistema(V.estado);
+    };
+    if (window.Shell.pestana) window.Shell.alCambiarPestana(window.Shell.pestana);
   }
-  document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => pestana(b.dataset.tab)));
-  let tab0 = "gente"; try { tab0 = localStorage.getItem("mv_tab") || "gente"; } catch (e) {}
-  pestana(document.querySelector("#tabs [data-tab='" + tab0 + "']") ? tab0 : "gente");
   $("chk-seguir").addEventListener("change", (e) => { V.seguir = e.target.checked; if (V.pedirRender) V.pedirRender(); });
   // Capas que se leen al dibujar la escena (en vivo.js): al alternarlas hay que redibujar.
   ["chk-fauna", "chk-senderos", "chk-chunks"].forEach((id) => {

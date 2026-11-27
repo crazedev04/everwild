@@ -1,5 +1,26 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Caparazón inmersivo de la interfaz (Etapa 3C del rediseño)
+
+### Nuevo
+- **Vista inmersiva**: el lienzo ocupa la pantalla entera. Se fueron la barra de aplicación permanente y la columna lateral fija; quedan indicadores ligeros en las esquinas, un reloj compacto y una barra contextual que aparece al interactuar con el mundo y se esconde sola (no se esconde con un poder armado).
+- **Administración de mundos como overlay** (`#ov-mundos`): mundo activo, exportar, nuevo y eliminar, bajo demanda desde el HUD y con `Escape` para cerrar.
+- **Riel de paneles y cajón contextual**: ocho paneles en un riel lateral; el cajón arranca cerrado y se abre al elegir uno. Seleccionar a alguien abre su ficha sola.
+- **Panel de ecosistema**: clima y tiempo, población, **qué está haciendo la gente** (agregado de `accion` de los vivos), era y últimos sucesos, todo del mismo mensaje de estado que ya llegaba. Lo que el servidor no manda se muestra como «sin dato», no como cero.
+- **Móvil real**: el cajón es una hoja inferior y el riel se apoya encima en vez de quedar tapado.
+
+### Arreglado
+- **Inspector reordenado** según el diseño original: identidad → vitales → mente → relaciones → historia, con rótulos de grupo.
+- **Vacíos honestos en la ficha**: «Lo que pensó» explica que con cerebro remoto la cognición no deja el texto de cada decisión en la base de este mundo (la API los lee de `decisiones`, que el puente remoto no escribe), en vez de culpar a un modelo apagado. «Lo que aprendió» ya no promete una reflexión que sin modelo de lenguaje nunca ocurre, y usa la cadencia real (cada 3 días del mundo, `mente.py`), no «una vez por día».
+- **Vitales de los muertos**: se ocultan. Mantenían el último valor leído y le ponían «Agua: lleno» a quien había muerto de sed.
+- **Sin CSS embebido**: `index.html` quedó como estructura; el estilo vive en `ui/shell.css` (deuda que la Etapa 2 había diferido).
+
+### Verificación
+- `tests/js/shell.test.cjs`: resúmenes de clima y población con datos ausentes, actividad agregada, motivos de vacío por tipo de cerebro, y un **inventario de controles** que falla si el HTML pierde un id que usan `mapa.js`, `vivo.js`, `shell.js` o `escena.js`. 125 pruebas JS pasan.
+- Revisión visual con el mundo real corriendo (escritorio y móvil 375×812): sin errores de consola, HUD sin superposiciones, overlay de mundos, cajón, ficha con los dos mensajes honestos y hoja inferior con el riel accesible.
+- Suite de Python: 458 pasan. Los 2 fallos y los 13 módulos que no colectan son previos e idénticos en la rama base.
+- No se tocó el motor, la persistencia, el backend, `ui/mapa.js`, `ui/sprites.js` ni `ui/render/*` (E1–E8 intactos; el mapa quedó fuera de esta etapa).
+
 ## Sin publicar — El agua deja de volverse invisible con sed mortal
 
 ### Arreglado
