@@ -214,6 +214,41 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
                                             "position": [float(otro.x), float(otro.y)]}})
         return hechos
 
+    @staticmethod
+    def _necesidades_del_cuerpo(h: HabitanteSim) -> dict[str, float]:
+        """El cuerpo que MV conserva, en la escala del contrato de CE (100=saciada, 0=crítica).
+
+        MV es la autoridad física; CE refleja estos valores y los marca `host_driven`,
+        así que deja de decaerlos por su cuenta. Se INVIERTE la escala de `sed` y
+        `hambre`, que en MV son "cuánto falta" (0=ok, 100=muerte); `energia` y `salud`
+        ya van en el mismo sentido que CE.
+
+        Nombres: el canónico del contrato es el de CE. `energia` se manda como `energy`;
+        MV la conserva con su nombre interno y la traducción vive sólo acá.
+
+        **`rest`**: CE trae `rest` entre sus necesidades por defecto y, mientras el host
+        no la informe, la decae sola (0,5 por tick) sin que MV pueda satisfacerla nunca.
+        Medido en el mundo `das`: `satisfy_rest` se llevó 2.555 de 4.937 propuestas (52%),
+        y Fausto murió de sed con `sed` en 0 pidiendo `rest` veinte veces seguidas. El
+        cansancio en MV no es una barra aparte: es `energia` —lo único que lo repone es
+        dormir (`+0,15/min`, `simulacion.py`) y `mente.py` llama literalmente «cansancio»
+        a `100 - energia`—. Así que `rest` informa esa misma medida del cuerpo. No se
+        fusionan del lado de CE: siguen siendo dos necesidades con sus propios umbrales
+        (energy 35, rest 20); lo que se corrige es que ninguna de las dos quede inventando
+        un valor que este mundo no tiene.
+        """
+        def claro(v: float) -> float:
+            return max(0.0, min(100.0, float(v)))
+
+        cansancio = claro(h.energia)
+        return {
+            "sed": claro(100.0 - float(h.sed)),
+            "hambre": claro(100.0 - float(h.hambre)),
+            "energy": cansancio,
+            "rest": cansancio,
+            "salud": claro(h.salud),
+        }
+
     def _observacion_remota(self, sim: Simulacion, h: HabitanteSim, brain_id: str) -> dict[str, Any]:
         t_sim = float(sim.t)
         ultimo = self._ultimo_tick.get(h.id, t_sim - 1.0)
@@ -225,19 +260,7 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
             "facts": self._hechos(sim, h, brain_id),
             "simulation_time": t_sim,
             "delta_simulation_time": dt,
-            # Estado fisiológico que MV conserva (autoridad física). CE lo refleja para
-            # decidir; no es propietario. Se INVIERTE la escala: en MV sed/hambre son
-            # "cuánto falta" (0=ok, 100=muerte), en CE la necesidad es "cuánto está
-            # satisfecha" (100=ok, 0=crítico). energia/salud ya son 100=ok en MV.
-            # El nombre canónico del contrato es `energy` (el de CE): MV conserva
-            # `energia` internamente y el adaptador la traduce acá, sin duplicar el
-            # estado ni dejar una necesidad fantasma del otro lado.
-            "needs": {
-                "sed": max(0.0, min(100.0, 100.0 - float(h.sed))),
-                "hambre": max(0.0, min(100.0, 100.0 - float(h.hambre))),
-                "energy": max(0.0, min(100.0, float(h.energia))),
-                "salud": max(0.0, min(100.0, float(h.salud))),
-            },
+            "needs": self._necesidades_del_cuerpo(h),
         }
 
     # ---------------------------------------------------------- decisión

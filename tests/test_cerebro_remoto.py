@@ -1224,3 +1224,139 @@ def test_traducir_eat_con_comida_en_mano_es_comer():
         assert accion.get("objeto") == item
     finally:
         cerebro.cerrar()
+
+
+# --------------------------------------------------------------------------- rest
+# CE trae `rest` entre sus necesidades por defecto. Mientras el host no la informe,
+# la decae sola y `satisfy_rest` domina la deliberación sin que MV pueda satisfacerla:
+# medido en el mundo `das`, 2.555 de 4.937 propuestas, y un habitante murió de sed
+# con `sed` en 0 pidiendo `rest` veinte veces seguidas. Estas pruebas fijan que el
+# cuerpo que MV conserva viaja completo.
+
+
+def test_observacion_incluye_rest_con_el_cansancio_real():
+    """`rest` viaja y vale lo que el cuerpo de MV dice: `energia` (100=descansado)."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante(energia=42.0)
+        needs = cerebro._observacion_remota(sim, h, "b1")["needs"]
+        assert "rest" in needs, "sin `rest` CE inventa el valor y lo decae solo"
+        assert needs["rest"] == 42.0
+        # El cansancio en MV es una sola medida del cuerpo: no hay una segunda barra
+        # que inventar, así que `energy` y `rest` informan lo mismo.
+        assert needs["rest"] == needs["energy"]
+    finally:
+        cerebro.cerrar()
+
+
+def test_rest_sigue_el_estado_real_del_habitante():
+    """Dormir repone energía en MV; la siguiente observación lo refleja en `rest`."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante(energia=20.0)
+        assert cerebro._observacion_remota(sim, h, "b1")["needs"]["rest"] == 20.0
+        h.energia = 95.0
+        assert cerebro._observacion_remota(sim, h, "b1")["needs"]["rest"] == 95.0
+        h.energia = 0.0
+        assert cerebro._observacion_remota(sim, h, "b1")["needs"]["rest"] == 0.0
+    finally:
+        cerebro.cerrar()
+
+
+def test_rest_queda_acotado_al_rango_del_contrato():
+    """CE acota [0,100]; MV manda ya acotado para no depender de eso."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        h.energia = 140.0
+        assert cerebro._observacion_remota(sim, h, "b1")["needs"]["rest"] == 100.0
+        h.energia = -5.0
+        assert cerebro._observacion_remota(sim, h, "b1")["needs"]["rest"] == 0.0
+    finally:
+        cerebro.cerrar()
+
+
+def test_las_demas_necesidades_no_cambian():
+    """Agregar `rest` no toca sed/hambre/energy/salud ni agrega nombres de más."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante(sed=40.0, hambre=30.0, energia=70.0, salud=80.0)
+        needs = cerebro._observacion_remota(sim, h, "b1")["needs"]
+        assert needs["sed"] == 60.0           # invertida
+        assert needs["hambre"] == 70.0        # invertida
+        assert needs["energy"] == 70.0        # directa, nombre canónico
+        assert needs["salud"] == 80.0         # directa
+        assert "energia" not in needs, "el nombre interno de MV no viaja"
+        assert set(needs) == {"sed", "hambre", "energy", "rest", "salud"}
+    finally:
+        cerebro.cerrar()
+
+
+def test_ce_marca_rest_como_host_driven_y_deja_de_decaerla():
+    """Contrato de CE: lo que informa el host no se decae del otro lado.
+
+    Se usa el `NeedsSystem` real de la distribución, sin tocarlo: es el que decide
+    si `rest` sigue siendo una necesidad fantasma o pasa a ser estado del cuerpo.
+    """
+    pytest.importorskip("cognitive_engine")
+    from cognitive_engine.decision.needs import NeedsSystem
+
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    sim, h = _sim_y_habitante(energia=60.0)
+    needs = CerebroCognitivoRemoto._necesidades_del_cuerpo(h)
+
+    sistema = NeedsSystem.create_humanoid_defaults()
+    assert "rest" in sistema.needs, "la premisa es que CE trae `rest` de fábrica"
+    assert sistema.needs["rest"].decay_rate > 0.0
+
+    sistema.sync_from_host(needs)
+    assert "rest" in sistema.host_driven
+    assert sistema.needs["rest"].value == 60.0
+
+    sistema.tick_decay(10.0)
+    assert sistema.needs["rest"].value == 60.0, "host_driven no se decae del lado de CE"
+    # Todo el cuerpo que MV manda queda bajo autoridad del host, no sólo `rest`.
+    for nombre in ("sed", "hambre", "energy", "salud"):
+        assert nombre in sistema.host_driven
+
+
+def test_sin_rest_la_necesidad_decae_sola_del_lado_de_ce():
+    """Reproduce el defecto: lo que el host no informa, CE lo baja por su cuenta."""
+    pytest.importorskip("cognitive_engine")
+    from cognitive_engine.decision.needs import NeedsSystem
+
+    sistema = NeedsSystem.create_humanoid_defaults()
+    sin_rest = {"sed": 50.0, "hambre": 50.0, "energy": 60.0, "salud": 100.0}
+    sistema.sync_from_host(sin_rest)
+    assert "rest" not in sistema.host_driven
+
+    antes = sistema.needs["rest"].value
+    sistema.tick_decay(10.0)
+    assert sistema.needs["rest"].value < antes, (
+        "si esto no baja, el defecto ya no se reproduce y la prueba dejó de medir algo"
+    )
+
+
+def test_rest_critica_solo_cuando_el_cuerpo_lo_dice():
+    """Con el cuerpo descansado, `rest` deja de cruzar su umbral crítico en CE."""
+    pytest.importorskip("cognitive_engine")
+    from cognitive_engine.decision.needs import NeedsSystem
+
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    sim, h = _sim_y_habitante(energia=100.0)
+    sistema = NeedsSystem.create_humanoid_defaults()
+    sistema.sync_from_host(CerebroCognitivoRemoto._necesidades_del_cuerpo(h))
+    sistema.tick_decay(200.0)
+    assert not sistema.needs["rest"].is_critical, (
+        "descansado y sin decaimiento local, `rest` no puede volverse crítica"
+    )
+
+    h.energia = 5.0          # agotado de verdad: ahí sí corresponde
+    sistema.sync_from_host(CerebroCognitivoRemoto._necesidades_del_cuerpo(h))
+    assert sistema.needs["rest"].is_critical

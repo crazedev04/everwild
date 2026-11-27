@@ -88,11 +88,32 @@ El adaptador remoto traduce ambas direcciones sin duplicar lógica cognitiva:
 (`Observation.needs`, `sync_from_host`) refleja el estado pero **no lo persiste como
 autoridad** ni lo decae mientras el host lo reporte. Escala invertida para sed/hambre
 (MV 0=ok, 100=muerte → CE 100=ok, 0=crítico); energia/salud ya son 100=ok en MV. Se
-mandan `sed`, `hambre`, `energy`, `salud`. El nombre canónico del contrato es `energy`
-(el de CE): MV conserva `energia` internamente y el adaptador lo traduce al mandarlo,
-así no queda una necesidad fantasma en cero del otro lado ni se duplica el estado. CE
-crea las que no existan con decaimiento local 0 (host-driven). MV nunca permite que CE
-sobrescriba los valores físicos.
+mandan `sed`, `hambre`, `energy`, `rest`, `salud`. El nombre canónico del contrato es
+`energy` (el de CE): MV conserva `energia` internamente y el adaptador lo traduce al
+mandarlo, así no queda una necesidad fantasma en cero del otro lado ni se duplica el
+estado. CE crea las que no existan con decaimiento local 0 (host-driven). MV nunca
+permite que CE sobrescriba los valores físicos. El armado vive en
+`CerebroCognitivoRemoto._necesidades_del_cuerpo`, única fuente del mapeo.
+
+#### `rest`: por qué también se manda
+
+`rest` es una de las necesidades que CE trae de fábrica
+(`NeedsSystem.create_humanoid_defaults`: decaimiento 0,5 por tick, umbral crítico 20).
+Mientras el host no la informe no queda `host_driven`, CE la baja por su cuenta y
+`satisfy_rest` domina la deliberación **con una necesidad que Mundo Vivo no puede
+satisfacer nunca**, porque de este lado no existe.
+
+Medido en el mundo `das` (75.277 minutos simulados, 4.937 propuestas de CE): `rest` fue
+la acción propuesta 2.611 veces y `satisfy_rest` el objetivo de 2.555, el **52%** de
+todas las decisiones. Fausto murió de sed con `sed` en 0 pidiendo `rest` veinte veces
+seguidas entre los ticks 5.404 y 5.583.
+
+El cansancio en Mundo Vivo **no es una barra aparte**: es `energia`. Lo único que lo
+repone es dormir (`+0,15/min` en `_actualizar`, por el factor de la cama) y `mente.py`
+llama literalmente «cansancio» a `100 - energia`. Así que `rest` informa esa misma
+medida del cuerpo. Del lado de CE las dos necesidades **siguen separadas**, con sus
+propios umbrales (`energy` 35, `rest` 20); lo que cambia es que ninguna de las dos
+inventa un valor que este mundo no tiene.
 
 ### Percepción de comida (MV → CE)
 
@@ -139,7 +160,8 @@ La correlación observación→propuesta→resultado se mantiene por `proposal_i
 reintento sin duplicar, caché de propuestas, ACK, cierre) e **integración real** contra
 `CcaHttpServer` de la distribución (observación → propuesta → resultado correlacionado).
 Cubre además: `needs` en la observación (energía viaja como `energy`, sin `energia`
-fantasma), traducción de abstractas (`drink`/`eat`/`rest`/`explore`/`move_to`/`gather`),
+fantasma; `rest` viaja con el cansancio real y CE lo marca `host_driven` y deja de
+decaerlo), traducción de abstractas (`drink`/`eat`/`rest`/`explore`/`move_to`/`gather`),
 `accion_invalida` para desconocidas, `propuesta_fresca` (expira rancias, entrega fresca),
 el hecho de comida (sólo si hay alimento real accesible, sin fantasma), y el circuito de
 supervivencia (CE propone drink → MV ejecuta beber → sed baja → resultado accepted a CE;

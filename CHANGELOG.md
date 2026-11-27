@@ -1,5 +1,17 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — El cerebro remoto deja de tener una necesidad fantasma de descanso
+
+### Arreglado
+- **`rest` viaja en la observación**: `_observacion_remota` mandaba `sed`, `hambre`, `energy` y `salud`, pero no `rest`, que Cognitive Engine trae entre sus necesidades por defecto. Al no informarla, CE no la marcaba `host_driven`, la decaía por su cuenta (0,5 por tick) y `satisfy_rest` dominaba la deliberación con una necesidad que Mundo Vivo no puede satisfacer. Medido en el mundo `das` (75.277 minutos simulados): `rest` fue la acción propuesta 2.611 veces de 4.937 y `satisfy_rest` el objetivo de 2.555, el **52%** de las decisiones; Fausto murió de sed con `sed` en 0 pidiendo `rest` veinte veces seguidas.
+- **Una sola fuente del mapeo del cuerpo**: `CerebroCognitivoRemoto._necesidades_del_cuerpo` arma el diccionario completo con la escala del contrato. El cansancio en Mundo Vivo no es una barra aparte —es `energia`, lo único que repone dormir—, así que `rest` informa esa misma medida; del lado de CE siguen siendo dos necesidades separadas con sus propios umbrales (`energy` 35, `rest` 20).
+
+### Verificación
+- 7 pruebas nuevas en `tests/test_cerebro_remoto.py`: `rest` presente y con el valor real, sigue el estado del habitante, acotado a [0,100], las otras necesidades sin cambios ni nombres de más, y contra el `NeedsSystem` real de la distribución: `rest` queda `host_driven` y `tick_decay` deja de bajarlo, más la reproducción del defecto (sin informarlo, CE sí lo baja) y el umbral crítico siguiendo al cuerpo.
+- Reproducción medida contra el commit base: 6 de las 7 pruebas fallan antes del cambio.
+- 465 pruebas de Python y 125 de JS pasan. Los 2 fallos y los 13 módulos que no colectan son previos e idénticos en la rama base.
+- No se tocó Cognitive Engine, ni sus contratos, ni el cerebro embebido, ni la política de planificación, ni el catálogo de capacidades, ni la ventana de frescura, ni la interfaz.
+
 ## Sin publicar — Caparazón inmersivo de la interfaz (Etapa 3C del rediseño)
 
 ### Nuevo
