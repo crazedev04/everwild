@@ -1,5 +1,20 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Catálogo dinámico de capacidades (MV es la fuente de verdad)
+
+### Nuevo
+- **MV publica su catálogo real de capacidades en Cognitive Engine**: al dar de alta un habitante, tras autorizar su cerebro, el adaptador hace `POST /brains/{id}/capabilities` con las 7 acciones abstractas que el motor **ejecuta de verdad** (`drink`→beber, `eat`→comer/juntar, `rest`→dormir, `gather`, `move_to`→ir, `explore`, `wait`). CE planifica con ese catálogo; MV sigue validando y ejecutando (CE sólo propone). La fuente de verdad es el host, no un catálogo por defecto de CE.
+- **Registro idempotente y verificado por GET**: `registrar_capacidades` envía el catálogo y lo confirma con `GET /brains/{id}/capabilities`; si coincide, marca el cerebro como al día y **no reenvía por tick**. Ante un CE caído reintenta acotado y no rompe el alta del habitante. Un adapter nuevo (reinicio/reconexión) parte con el set vacío y vuelve a registrar en el próximo alta.
+- **Métodos del cliente**: `enviar_capacidades` (POST), `capabilidades` (GET) y `registrar_capacidades` (POST+verificación) en `MundoVivoRemoteAdapter`, reutilizando el mismo transporte (token, timeout, conteo de errores) que el resto.
+
+### Arreglado
+- **El id del cerebro viaja literal en la ruta de capacidades**: codificar los `:` del id (`e2e%3A...`) rompía el match porque el servidor de CE no decodifica segmentos de ruta. Ahora la ruta usa el id tal cual, igual que el resto del cliente CCA. Síntoma: `404 brain_not_found` contra un cerebro que sí existía.
+
+### Verificación
+- 5 pruebas nuevas en `tests/test_cerebro_remoto.py` (catálogo real = las 7 ejecutables con claves simbólicas del contrato; POST+GET coincide; idempotente sin re-POST; detecta no-coincidencia; el alta registra el catálogo). Suite remota: 74 passed; con spawn: 82 passed.
+- E2E contra CE real (HEAD `feat/dynamic-capability-catalog`): `registrar_capacidades`→`registrado`, GET confirma 7 capacidades, segunda llamada `ya_estaba`, 0 errores. Corrida sostenida de 600 ticks (4 habitantes, mundo descartable): 4/4 vivos a t=1080 min, 18 propuestas→15 aceptadas→11 completadas, 0 errores de transporte, y las capacidades nuevas disparando de verdad (H2 bebió: sed 45→21,9; H1 comió: hambre 72→61,5; goals `satisfy_hambre`/`satisfy_sed`/`satisfy_energy`). El catálogo quedó persistido en CE para los cerebros de la corrida.
+- No se tocó Cognitive Engine (sólo lectura), ni el renderer, ni el mundo real `datos/mundos/asd.db`.
+
 ## Sin publicar — Entrada, creación de mundos y cognición visible
 
 ### Nuevo

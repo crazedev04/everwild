@@ -213,3 +213,40 @@ hubo 875 decisiones tomadas y cero filas, que es de donde la ficha saca «lo que
 Se anota la propuesta que CE mandó (acción, objetivo, parámetros y confianza), no una
 reconstrucción. `_PropuestaRemota` conserva además `justification`, el razonamiento que
 CE adjunta y que hasta ahora se descartaba.
+
+## Catálogo dinámico de capacidades (MV manda, CE propone)
+
+El motor **no** tiene un catálogo de capacidades por defecto que CE asuma: lo publica el
+host. Al dar de alta un habitante, `registrar_habitante` autoriza el cerebro y, si quedó
+`registrado`/`ya_existia`, llama a `registrar_capacidades` con el catálogo real
+(`_catalogo_capacidades`). Ese catálogo declara **sólo** acciones que el motor ejecuta de
+verdad; cada una se mapea en `_traducir_abstracta` a una operación física:
+
+| capacidad | efecto en MV | `needs` (cuerpo) |
+|---|---|---|
+| `drink`   | `beber`            | `sed` |
+| `eat`     | `comer` / `juntar` | `hambre` |
+| `rest`    | `dormir`           | `rest`, `energy` |
+| `gather`  | `beber`/`comer`/`juntar` | — |
+| `move_to` | `ir`               | — |
+| `explore` | `ir` explorando    | — |
+| `wait`    | `esperar`          | — |
+
+Las claves de `preconditions`/`effects` son las simbólicas del contrato de CE
+(`resource_visible`, `resource_known`, `need_satisfied`, `idle`, `novelty`), **nunca** ids
+de ítems de MV. `needs`/`excludes` son las necesidades del cuerpo que MV comunica en la
+observación (`sed`, `hambre`, `energy`/`rest`).
+
+Transporte (en `MundoVivoRemoteAdapter`):
+- `enviar_capacidades(brain_id, caps)` → `POST /brains/{id}/capabilities` (reemplazo atómico).
+- `capabilidades(brain_id)` → `GET /brains/{id}/capabilities` (catálogo vigente).
+- `registrar_capacidades(brain_id, caps)` → envía y **verifica por GET**; devuelve
+  `registrado` | `ya_estaba` | `error`. Idempotente: no reenvía por tick (set
+  `_catalogos_ok`); un adapter nuevo vuelve a registrar en el próximo alta.
+
+**El id del cerebro viaja literal en la ruta** (con sus `:`): el servidor de CE no
+decodifica segmentos de ruta, así que codificar los `:` da `404 brain_not_found` contra un
+cerebro que existe. Igual que el resto del cliente CCA.
+
+CE sólo **propone**; MV valida y ejecuta. `ACCEPTED` en CE no significa ejecutado: la
+fuente de verdad del efecto es el `estado` del habitante en MV.

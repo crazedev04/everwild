@@ -157,6 +157,11 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
                 )
             except Exception:  # noqa: BLE001 - persistencia de estado es best-effort
                 pass
+        # Catálogo dinámico: MV es la fuente de verdad de las capacidades ejecutables.
+        # Se registra una vez por cerebro, en el alta (no por tick), tras autorizar el
+        # token restringido. Idempotente y verificado por GET dentro del adapter.
+        if estado in ("registrado", "ya_existia"):
+            self._adapter.registrar_capacidades(brain_id, self._catalogo_capacidades())
         return estado
 
     def inicializar(self, mundo) -> dict:
@@ -315,6 +320,36 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
     _ACCIONES_ABSTRACTAS = frozenset(
         {"explore", "move_to", "gather", "drink", "eat", "rest"}
     )
+
+    @staticmethod
+    def _catalogo_capacidades() -> list[dict[str, Any]]:
+        """Catálogo REAL de capacidades que MV ejecuta (fuente de verdad del host).
+
+        Cada entrada es una acción abstracta que `_traducir_abstracta` mapea a una
+        operación física real del motor: drink→beber, eat→comer/juntar, rest→dormir,
+        gather→beber/comer/juntar, move_to→ir, explore→ir-explorando, wait→esperar.
+        No se declaran capacidades decorativas ni efectos que el motor no produzca. Las
+        claves simbólicas (resource_visible, resource_known, need_satisfied, idle,
+        novelty) son el contrato de planificación de CE; `needs`/`excludes` son las
+        necesidades del cuerpo que MV comunica (sed, hambre, energy/rest).
+        """
+        RV, RK, NS = "resource_visible", "resource_known", "need_satisfied"
+        return [
+            {"name": "drink", "preconditions": {RV: True}, "effects": {NS: True},
+             "cost": 1.0, "needs": ["sed"], "excludes": []},
+            {"name": "eat", "preconditions": {RV: True}, "effects": {NS: True},
+             "cost": 1.0, "needs": ["hambre"], "excludes": []},
+            {"name": "rest", "preconditions": {}, "effects": {NS: True},
+             "cost": 1.0, "needs": ["rest", "energy"], "excludes": []},
+            {"name": "gather", "preconditions": {RV: True}, "effects": {NS: True},
+             "cost": 2.0, "needs": [], "excludes": []},
+            {"name": "move_to", "preconditions": {RK: True}, "effects": {RV: True},
+             "cost": 2.0, "needs": [], "excludes": []},
+            {"name": "explore", "preconditions": {}, "effects": {RK: True, "novelty": True},
+             "cost": 3.0, "needs": [], "excludes": []},
+            {"name": "wait", "preconditions": {}, "effects": {"idle": True},
+             "cost": 0.5, "needs": [], "excludes": []},
+        ]
 
     def _traducir(self, sim: Simulacion, h: HabitanteSim, propuesta: Any) -> dict:
         tipo = propuesta.action_type

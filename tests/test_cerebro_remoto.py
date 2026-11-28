@@ -30,6 +30,8 @@ class ClienteFalso:
         self.tokens_conocidos = {"restr", "admin"}
         self.fail_authorize_once = set()
         self.fail_authorize = set()
+        self.capacidades = {}      # brain_id -> lista de capacidades (POST/GET)
+        self.posts_cap = []        # registro de POST /capabilities por brain_id
 
     def create_brain(self, brain_id, name, *, personality=None):
         if brain_id in self.always_fail_create:
@@ -82,6 +84,29 @@ class ClienteFalso:
     def expire(self, brain_id, proposal_id):
         self.acks.append((brain_id, proposal_id))
         return {"status": "expired"}
+
+    def _request(self, method, path, body=None):
+        """Transporte HTTP en memoria para el catálogo de capacidades."""
+        import urllib.parse
+
+        partes = path.strip("/").split("/")
+        if len(partes) == 3 and partes[0] == "brains" and partes[2] == "capabilities":
+            bid = urllib.parse.unquote(partes[1])
+            if bid not in self.creados:
+                raise CcaError(404, "not_found")
+            if method == "POST":
+                caps = (body or {}).get("capabilities")
+                if not caps:
+                    raise CcaError(422, "invalid_capabilities")
+                self.posts_cap.append(bid)
+                self.capacidades[bid] = list(caps)
+                return {"brain_id": bid, "count": len(caps),
+                        "capabilities": {c["name"]: c for c in caps}}
+            if method == "GET":
+                caps = self.capacidades.get(bid, [])
+                return {"brain_id": bid, "count": len(caps),
+                        "capabilities": {c["name"]: c for c in caps}}
+        raise CcaError(404, "not_found")
 
     def close(self):
         return None
@@ -1508,3 +1533,87 @@ def test_mundos_nuevos_nacen_conectados_a_ce():
 
     assert NuevoMundo().conectar_cca is True
     assert NuevoMundo(conectar_cca=False).conectar_cca is False   # sigue siendo elegible
+
+
+# ---------------------------------------------------------------- catálogo de capacidades
+def test_catalogo_capacidades_reales_son_las_ejecutables():
+    """El catálogo declara sólo acciones que el motor ejecuta de verdad (7 abstractas)."""
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    caps = CerebroCognitivoRemoto._catalogo_capacidades()
+    nombres = {c["name"] for c in caps}
+    assert nombres == {"drink", "eat", "rest", "gather", "move_to", "explore", "wait"}
+    # cada capacidad lleva needs/excludes coherentes con el cuerpo que MV comunica
+    por_nombre = {c["name"]: c for c in caps}
+    assert por_nombre["drink"]["needs"] == ["sed"]
+    assert por_nombre["eat"]["needs"] == ["hambre"]
+    assert por_nombre["rest"]["needs"] == ["rest", "energy"]
+    # todas usan claves simbólicas del contrato de CE, no ids de ítems de MV
+    simbolos = {"resource_visible", "resource_known", "need_satisfied", "idle", "novelty"}
+    for c in caps:
+        assert set(c["preconditions"]) <= simbolos
+        assert set(c["effects"]) <= simbolos
+
+
+def test_registrar_capacidades_post_y_verifica_get():
+    """POST reemplaza el catálogo y GET lo confirma; queda marcado como registrado."""
+    cliente = ClienteFalso()
+    adapter = _adaptador(cliente)
+    try:
+        adapter.registrar_cerebro("b1", "Ayla")
+        caps = [{"name": "drink", "needs": ["sed"], "excludes": []}]
+        assert adapter.registrar_capacidades("b1", caps) == "registrado"
+        assert cliente.posts_cap == ["b1"]
+        guardadas = cliente.capacidades["b1"]
+        assert [c["name"] for c in guardadas] == ["drink"]
+    finally:
+        adapter.cerrar()
+
+
+def test_registrar_capacidades_es_idempotente():
+    """Una vez registrado no se reenvía: devuelve ya_estaba y no repite el POST."""
+    cliente = ClienteFalso()
+    adapter = _adaptador(cliente)
+    try:
+        adapter.registrar_cerebro("b1", "Ayla")
+        caps = [{"name": "wait", "needs": [], "excludes": []}]
+        assert adapter.registrar_capacidades("b1", caps) == "registrado"
+        assert adapter.registrar_capacidades("b1", caps) == "ya_estaba"
+        assert cliente.posts_cap == ["b1"]          # un solo POST
+    finally:
+        adapter.cerrar()
+
+
+def test_registrar_capacidades_detecta_no_coincidencia():
+    """Si GET no devuelve lo enviado, es error (no se marca como registrado)."""
+    class ClienteMaligno(ClienteFalso):
+        def _request(self, metodo, ruta, body=None):
+            r = super()._request(metodo, ruta, body)
+            if metodo == "GET" and isinstance(r, dict):
+                r["capabilities"] = {}      # CE «pierde» el catálogo
+            return r
+
+    cliente = ClienteMaligno()
+    adapter = _adaptador(cliente)
+    try:
+        adapter.registrar_cerebro("b1", "Ayla")
+        caps = [{"name": "drink", "needs": ["sed"], "excludes": []}]
+        assert adapter.registrar_capacidades("b1", caps) == "error"
+        assert "b1" not in adapter._catalogos_ok
+    finally:
+        adapter.cerrar()
+
+
+def test_alta_habitante_registra_catalogo_en_ce():
+    """registrar_habitante envía el catálogo real tras autorizar el cerebro."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        assert cerebro.registrar_habitante(sim, h) in ("registrado", "ya_existia")
+        bid = cerebro._brain_id(sim, h)
+        assert bid in cliente.capacidades
+        nombres = {c["name"] for c in cliente.capacidades[bid]}
+        assert {"drink", "eat", "rest"} <= nombres
+    finally:
+        cerebro.cerrar()

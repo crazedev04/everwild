@@ -78,6 +78,10 @@ class MundoVivoRemoteAdapter:
         self._consumidor: Optional[threading.Thread] = None
         self._conocidos: set[str] = set()
         self._autorizados: set[str] = set()
+        # Catálogos de capacidades ya enviados y verificados por cerebro (evita re-POST
+        # por tick; se recupera ante reinicios/reconexiones porque el adapter nuevo parte
+        # con el set vacío y vuelve a registrar en el próximo alta).
+        self._catalogos_ok: set[str] = set()
         self.errores = 0
         # Observabilidad: contadores y marcas de la última comunicación exitosa con
         # CE por tipo. El heartbeat los usa para distinguir "conectado" de "activo"
@@ -274,6 +278,90 @@ class MundoVivoRemoteAdapter:
         except Exception:  # noqa: BLE001 - cliente inesperado: la ficha no puede romperse
             self.errores += 1
             return None
+
+    # ---------------------------------------------------------- catálogo de capacidades
+    def _ruta_capacidades(self, brain_id: str) -> str:
+        # El id viaja literal (con sus `:`), igual que el resto del cliente CCA: el
+        # servidor no decodifica segmentos de ruta, así que codificar rompería el match.
+        return "/brains/%s/capabilities" % brain_id
+
+    def enviar_capacidades(self, brain_id: str, capabilities: list[dict[str, Any]]) -> bool:
+        """POST /brains/{id}/capabilities: reemplaza atómicamente el catálogo del cerebro.
+
+        Usa el mismo transporte (token, timeout, errores) que el resto del cliente. El
+        token restringido debe estar autorizado para el cerebro (lo hace `registrar_cerebro`).
+        Reintenta acotado ante fallos transitorios. True si CE aceptó el catálogo.
+        """
+        pedir = getattr(self._cliente, "_request", None)
+        if pedir is None:                     # cliente inyectado en pruebas sin transporte
+            return False
+        ruta = self._ruta_capacidades(brain_id)
+        for intento in range(3):
+            try:
+                pedir("POST", ruta, {"capabilities": capabilities})
+                return True
+            except CcaError as exc:
+                status = getattr(exc, "status", None)
+                self.errores += 1
+                if status in (0, 409, 429) or (status is not None and status >= 500):
+                    if self._stop.wait(0.2 * (intento + 1)):
+                        return False
+                    continue
+                self._ultimo_error = f"{status}: {exc}"
+                return False
+            except Exception:  # noqa: BLE001 - cliente inesperado: no rompe el alta
+                self.errores += 1
+                return False
+        return False
+
+    def capabilidades(self, brain_id: str) -> Optional[dict[str, Any]]:
+        """GET /brains/{id}/capabilities: catálogo vigente, o None ante fallo/ausencia."""
+        pedir = getattr(self._cliente, "_request", None)
+        if pedir is None:
+            return None
+        try:
+            return pedir("GET", self._ruta_capacidades(brain_id))
+        except CcaError as exc:
+            self.errores += 1
+            self._ultimo_error = f"{getattr(exc, 'status', '?')}: {exc}"
+            return None
+        except Exception:  # noqa: BLE001 - cliente inesperado
+            self.errores += 1
+            return None
+
+    @staticmethod
+    def _nombres_catalogo(respuesta: dict[str, Any]) -> set[str]:
+        """Nombres de capacidades de la respuesta GET (dict por nombre o lista)."""
+        caps = respuesta.get("capabilities") if isinstance(respuesta, dict) else None
+        if isinstance(caps, dict):
+            return set(caps.keys())
+        if isinstance(caps, list):
+            return {str(c.get("name")) for c in caps if isinstance(c, dict)}
+        return set()
+
+    def registrar_capacidades(self, brain_id: str, capabilities: list[dict[str, Any]]) -> str:
+        """Envía el catálogo y lo verifica por GET. Idempotente (no reenvía si ya coincide).
+
+        Devuelve "registrado" | "ya_estaba" | "error". No se reenvía en cada tick: sólo
+        la primera vez por cerebro (o tras un reinicio del adapter, que arranca con el set
+        vacío). La verificación por GET confirma que CE recibió exactamente lo enviado.
+        """
+        if brain_id in self._catalogos_ok:
+            return "ya_estaba"
+        if not capabilities:
+            return "error"
+        if not self.enviar_capacidades(brain_id, capabilities):
+            return "error"
+        got = self.capabilidades(brain_id)
+        if got is None:
+            return "error"
+        enviados = {str(c.get("name")) for c in capabilities if isinstance(c, dict)}
+        if self._nombres_catalogo(got) != enviados:
+            self.errores += 1
+            self._ultimo_error = "el catálogo recibido por GET no coincide con el enviado"
+            return "error"
+        self._catalogos_ok.add(brain_id)
+        return "registrado"
 
     # ---------------------------------------------------------- secuencia
     def _siguiente_seq(self, brain_id: str) -> int:
