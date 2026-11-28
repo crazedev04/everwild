@@ -229,8 +229,7 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
                                             "position": [float(otro.x), float(otro.y)]}})
         return hechos
 
-    @staticmethod
-    def _necesidades_del_cuerpo(h: HabitanteSim) -> dict[str, float]:
+    def _necesidades_del_cuerpo(self, sim: Simulacion, h: HabitanteSim) -> dict[str, float]:
         """El cuerpo que MV conserva, en la escala del contrato de CE (100=saciada, 0=crítica).
 
         MV es la autoridad física; CE refleja estos valores y los marca `host_driven`,
@@ -256,12 +255,18 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
             return max(0.0, min(100.0, float(v)))
 
         cansancio = claro(h.energia)
+        frio = float(getattr(h, "frio", 0.0)) if sim.modulo("frio") else 0.0
         return {
             "sed": claro(100.0 - float(h.sed)),
             "hambre": claro(100.0 - float(h.hambre)),
             "energy": cansancio,
             "rest": cansancio,
             "salud": claro(h.salud),
+            # `calor`: el frío es una necesidad real del cuerpo (misma fórmula que el
+            # cerebro embebido: 100 - 100*frio). Se comunica para que `warm` (calentarse
+            # al fuego) sea un objetivo planificable; sin este dato, CE no podía formar
+            # `satisfy_calor` y la capacidad de calentarse quedaba inalcanzable.
+            "calor": claro(100.0 - 100.0 * frio),
         }
 
     def _observacion_remota(self, sim: Simulacion, h: HabitanteSim, brain_id: str) -> dict[str, Any]:
@@ -275,7 +280,7 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
             "facts": self._hechos(sim, h, brain_id),
             "simulation_time": t_sim,
             "delta_simulation_time": dt,
-            "needs": self._necesidades_del_cuerpo(h),
+            "needs": self._necesidades_del_cuerpo(sim, h),
         }
 
     # ---------------------------------------------------------- decisión
@@ -318,7 +323,7 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
     # reales, preservando parámetros/destinos. No se duplica lógica cognitiva: sólo
     # se mapea "qué hacer" (CE) a "cómo ejecutarlo" (MV).
     _ACCIONES_ABSTRACTAS = frozenset(
-        {"explore", "move_to", "gather", "drink", "eat", "rest"}
+        {"explore", "move_to", "gather", "drink", "eat", "rest", "warm"}
     )
 
     @staticmethod
@@ -327,11 +332,12 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
 
         Cada entrada es una acción abstracta que `_traducir_abstracta` mapea a una
         operación física real del motor: drink→beber, eat→comer/juntar, rest→dormir,
-        gather→beber/comer/juntar, move_to→ir, explore→ir-explorando, wait→esperar.
-        No se declaran capacidades decorativas ni efectos que el motor no produzca. Las
-        claves simbólicas (resource_visible, resource_known, need_satisfied, idle,
-        novelty) son el contrato de planificación de CE; `needs`/`excludes` son las
-        necesidades del cuerpo que MV comunica (sed, hambre, energy/rest).
+        warm→calentarse, gather→beber/comer/juntar, move_to→ir, explore→ir-explorando,
+        wait→esperar. No se declaran capacidades decorativas ni efectos que el motor no
+        produzca. Las claves simbólicas (resource_visible, resource_known,
+        need_satisfied, idle, novelty) son el contrato de planificación de CE;
+        `needs`/`excludes` son las necesidades del cuerpo que MV comunica (sed, hambre,
+        energy/rest, calor).
         """
         RV, RK, NS = "resource_visible", "resource_known", "need_satisfied"
         return [
@@ -341,6 +347,8 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
              "cost": 1.0, "needs": ["hambre"], "excludes": []},
             {"name": "rest", "preconditions": {}, "effects": {NS: True},
              "cost": 1.0, "needs": ["rest", "energy"], "excludes": []},
+            {"name": "warm", "preconditions": {RV: True}, "effects": {NS: True},
+             "cost": 0.5, "needs": ["calor"], "excludes": []},
             {"name": "gather", "preconditions": {RV: True}, "effects": {NS: True},
              "cost": 2.0, "needs": [], "excludes": []},
             {"name": "move_to", "preconditions": {RK: True}, "effects": {RV: True},
@@ -393,6 +401,13 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
             return self._traducir_comer(sim, h)
         if tipo == "rest":
             return {"tipo": "dormir", "min": sim.rng_cerebro.randint(240, 420)}
+        if tipo == "warm":
+            # Calentarse es quedarse al lado del fuego: el motor calienta a quien esté
+            # en el radio. `resource_visible` (fuego) garantiza que hay fogata cerca; si
+            # por lo que sea no la hay, no se espera en vano (CE replanifica).
+            if sim.fogata_cerca(h, sim.celdas(400.0)) is None:
+                return None
+            return {"tipo": "esperar", "min": 30, "motivo": "calentarse"}
         return None
 
     def _destino_de_parametros(self, params: dict):

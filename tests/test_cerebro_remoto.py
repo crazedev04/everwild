@@ -1317,7 +1317,7 @@ def test_las_demas_necesidades_no_cambian():
         assert needs["energy"] == 70.0        # directa, nombre canónico
         assert needs["salud"] == 80.0         # directa
         assert "energia" not in needs, "el nombre interno de MV no viaja"
-        assert set(needs) == {"sed", "hambre", "energy", "rest", "salud"}
+        assert set(needs) == {"sed", "hambre", "energy", "rest", "salud", "calor"}
     finally:
         cerebro.cerrar()
 
@@ -1334,7 +1334,11 @@ def test_ce_marca_rest_como_host_driven_y_deja_de_decaerla():
     from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
 
     sim, h = _sim_y_habitante(energia=60.0)
-    needs = CerebroCognitivoRemoto._necesidades_del_cuerpo(h)
+    cerebro = _cerebro_remoto_con_cliente(ClienteFalso())
+    try:
+        needs = cerebro._necesidades_del_cuerpo(sim, h)
+    finally:
+        cerebro.cerrar()
 
     sistema = NeedsSystem.create_humanoid_defaults()
     assert "rest" in sistema.needs, "la premisa es que CE trae `rest` de fábrica"
@@ -1377,15 +1381,19 @@ def test_rest_critica_solo_cuando_el_cuerpo_lo_dice():
 
     sim, h = _sim_y_habitante(energia=100.0)
     sistema = NeedsSystem.create_humanoid_defaults()
-    sistema.sync_from_host(CerebroCognitivoRemoto._necesidades_del_cuerpo(h))
-    sistema.tick_decay(200.0)
-    assert not sistema.needs["rest"].is_critical, (
-        "descansado y sin decaimiento local, `rest` no puede volverse crítica"
-    )
+    cerebro = _cerebro_remoto_con_cliente(ClienteFalso())
+    try:
+        sistema.sync_from_host(cerebro._necesidades_del_cuerpo(sim, h))
+        sistema.tick_decay(200.0)
+        assert not sistema.needs["rest"].is_critical, (
+            "descansado y sin decaimiento local, `rest` no puede volverse crítica"
+        )
 
-    h.energia = 5.0          # agotado de verdad: ahí sí corresponde
-    sistema.sync_from_host(CerebroCognitivoRemoto._necesidades_del_cuerpo(h))
-    assert sistema.needs["rest"].is_critical
+        h.energia = 5.0          # agotado de verdad: ahí sí corresponde
+        sistema.sync_from_host(cerebro._necesidades_del_cuerpo(sim, h))
+        assert sistema.needs["rest"].is_critical
+    finally:
+        cerebro.cerrar()
 
 
 # ------------------------------------------------- lo que el cerebro pensó, anotado
@@ -1537,17 +1545,18 @@ def test_mundos_nuevos_nacen_conectados_a_ce():
 
 # ---------------------------------------------------------------- catálogo de capacidades
 def test_catalogo_capacidades_reales_son_las_ejecutables():
-    """El catálogo declara sólo acciones que el motor ejecuta de verdad (7 abstractas)."""
+    """El catálogo declara sólo acciones que el motor ejecuta de verdad (8 abstractas)."""
     from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
 
     caps = CerebroCognitivoRemoto._catalogo_capacidades()
     nombres = {c["name"] for c in caps}
-    assert nombres == {"drink", "eat", "rest", "gather", "move_to", "explore", "wait"}
+    assert nombres == {"drink", "eat", "rest", "warm", "gather", "move_to", "explore", "wait"}
     # cada capacidad lleva needs/excludes coherentes con el cuerpo que MV comunica
     por_nombre = {c["name"]: c for c in caps}
     assert por_nombre["drink"]["needs"] == ["sed"]
     assert por_nombre["eat"]["needs"] == ["hambre"]
     assert por_nombre["rest"]["needs"] == ["rest", "energy"]
+    assert por_nombre["warm"]["needs"] == ["calor"]
     # todas usan claves simbólicas del contrato de CE, no ids de ítems de MV
     simbolos = {"resource_visible", "resource_known", "need_satisfied", "idle", "novelty"}
     for c in caps:
@@ -1615,5 +1624,76 @@ def test_alta_habitante_registra_catalogo_en_ce():
         assert bid in cliente.capacidades
         nombres = {c["name"] for c in cliente.capacidades[bid]}
         assert {"drink", "eat", "rest"} <= nombres
+    finally:
+        cerebro.cerrar()
+
+
+# ------------------------------------------------ catálogo ampliado: warm (calor)
+def test_catalogo_incluye_warm_para_calentarse():
+    """El catálogo real suma `warm` (calentarse al fuego), ejecutable y con need `calor`."""
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    caps = CerebroCognitivoRemoto._catalogo_capacidades()
+    por_nombre = {c["name"]: c for c in caps}
+    assert "warm" in por_nombre
+    assert por_nombre["warm"]["needs"] == ["calor"]
+    # warm se apoya en el mismo contrato genérico que drink/eat (resource_visible).
+    assert por_nombre["warm"]["preconditions"] == {"resource_visible": True}
+    assert por_nombre["warm"]["effects"] == {"need_satisfied": True}
+
+
+def test_necesidades_incluye_calor_real_del_frio():
+    """El frío del cuerpo viaja como necesidad `calor` (misma fórmula que el embebido)."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        sim.ajustes["modulos"]["frio"] = True
+        h.frio = 0.8                       # 80% de frío → calor = 100 - 80 = 20
+        needs = cerebro._observacion_remota(sim, h, "b1")["needs"]
+        assert needs["calor"] == 20.0
+        # sin módulo de frío, el calor es pleno (no se inventa un frío que no existe)
+        sim.ajustes["modulos"]["frio"] = False
+        assert cerebro._observacion_remota(sim, h, "b1")["needs"]["calor"] == 100.0
+    finally:
+        cerebro.cerrar()
+
+
+def test_traducir_warm_espera_al_fuego_o_replanifica():
+    """warm→esperar 30 al lado del fuego; sin fogata devuelve None (CE replanifica)."""
+    class _SimFuego:
+        def __init__(self, hay):
+            self.hay = hay
+
+        def celdas(self, m):
+            return 8
+
+        def fogata_cerca(self, h, r):
+            return {"x": 1, "y": 1} if self.hay else None
+
+    class _Hab:
+        x, y = 0.0, 0.0
+
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        con = cerebro._traducir_abstracta(_SimFuego(True), _Hab(), "warm", {}, "satisfy_calor")
+        assert con == {"tipo": "esperar", "min": 30, "motivo": "calentarse"}
+        sin = cerebro._traducir_abstracta(_SimFuego(False), _Hab(), "warm", {}, "satisfy_calor")
+        assert sin is None
+    finally:
+        cerebro.cerrar()
+
+
+def test_alta_registra_catalogo_completo_con_warm():
+    """El alta publica el catálogo ampliado (8 capacidades, warm incluida) en CE."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        assert cerebro.registrar_habitante(sim, h) in ("registrado", "ya_existia")
+        bid = cerebro._brain_id(sim, h)
+        nombres = {c["name"] for c in cliente.capacidades[bid]}
+        assert {"drink", "eat", "rest", "warm", "gather", "move_to", "explore", "wait"} <= nombres
     finally:
         cerebro.cerrar()

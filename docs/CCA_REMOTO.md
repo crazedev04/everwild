@@ -227,6 +227,7 @@ verdad; cada una se mapea en `_traducir_abstracta` a una operación física:
 | `drink`   | `beber`            | `sed` |
 | `eat`     | `comer` / `juntar` | `hambre` |
 | `rest`    | `dormir`           | `rest`, `energy` |
+| `warm`    | `calentarse` (esperar al fuego) | `calor` |
 | `gather`  | `beber`/`comer`/`juntar` | — |
 | `move_to` | `ir`               | — |
 | `explore` | `ir` explorando    | — |
@@ -250,3 +251,28 @@ cerebro que existe. Igual que el resto del cliente CCA.
 
 CE sólo **propone**; MV valida y ejecuta. `ACCEPTED` en CE no significa ejecutado: la
 fuente de verdad del efecto es el `estado` del habitante en MV.
+
+### Catálogo ampliado: `warm` (calor) y por qué el resto queda incompleto
+
+El catálogo embebido (`CerebroCognitivo._catalogo`) declara ~30 capacidades GOAP. No
+todas son ejecutables por la vía remota: CE sólo planifica sobre las claves genéricas del
+contrato (`resource_visible`, `resource_known`, `need_satisfied`, `idle`, `novelty`) y sólo
+forma un objetivo para una necesidad que el host comunica por debajo de su umbral. Una
+capacidad registrada con `resource_visible` genérico pero cuya ejecución necesita un hecho
+más específico se volvería un **fantasma** (CE la propone, el motor no puede concretarla y
+cae en `esperar`). Por eso no se registra nada que no se ejecute de verdad.
+
+- **`warm` → `calentarse`**: ejecutable. El frío es una necesidad real (`calor = 100 -
+  100*frio`, misma fórmula que el embebido) y el hecho `fuego` ya viaja en la observación.
+  Con `calor` crítico y fuego a la vista, CE forma `satisfy_calor` y propone `warm`; el
+  motor lo ejecuta quedándose quieto en el radio de la fogata.
+- **Incompletas (no registradas)**: `cazar`, `cocinar`, `curar_carne`, `encender`,
+  `tomar_fuego`, `ir_al_fuego`, `ensenar`, `proponer_hijo`, `ir_hacia_pareja`,
+  `buscar_pareja`, `responder_propuesta`, `fabricar`, `juntar_material`,
+  `juntar_para_inventar`, `inventar`, `usar`, `montar`, `desmontar`, `atravesar`. Motivos:
+  (a) requieren hechos que la observación remota no manda (presa, crudo, receta, material,
+  objeto usable, animal, pareja, propuesta pendiente); (b) su necesidad es `NUNCA_CRITICA`
+  por diseño (compañía, familia, herramientas, curiosidad), así que nunca es objetivo de
+  planificación —la interacción social y la familia se disparan por reflejo, no por urgencia—.
+  Registrarlas generaría fantasmas; completarlas exige enriquecer la percepción (más hechos
+  y necesidades), que es trabajo aparte.
