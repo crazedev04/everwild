@@ -13,6 +13,7 @@ resultado (accepted/rejected) y confirma (ACK).
 
 from __future__ import annotations
 
+import os
 from typing import Any, Optional
 
 from mundo_vivo.motor.simulacion import SED_DESPIERTA, CerebroDemo, HabitanteSim, Simulacion
@@ -23,6 +24,12 @@ from .cerebro_cognitivo import (
     METROS_VISTA_SOCIAL,
     SED,
     CALOR,
+    CURIOSIDAD,
+    FAMILIA,
+    HERRAMIENTAS,
+    UMBRAL_SED,
+    UMBRAL_HAMBRE,
+    UMBRAL_ENERGIA,
     CerebroCognitivo,
 )
 from .remote import MundoVivoRemoteAdapter
@@ -87,6 +94,12 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         self._anotaciones_fallidas = 0
         self._ultimo_error_anotando = ""
         self._creencias_vigentes: dict[int, tuple[float, dict[str, Any]]] = {}
+        # La compañía se satisface interactuando, no por cercanía (igual que el cerebro
+        # embebido): `_compania_de` lee este registro y `registrar_resultado` lo actualiza
+        # tras una interacción social exitosa. Sin esto, la necesidad de compañía del remoto
+        # no sabría cuándo fue la última charla.
+        self._ultima_charla: dict[int, float] = {}
+        self._charlas = 0
 
     # ---------------------------------------------------------- identidad
     @staticmethod
@@ -256,6 +269,38 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
 
         cansancio = claro(h.energia)
         frio = float(getattr(h, "frio", 0.0)) if sim.modulo("frio") else 0.0
+
+        # Necesidades secundarias (compañía, familia, herramientas, curiosidad): el
+        # cerebro embebido las declara con umbral NUNCA_CRITICA para que nunca le ganen
+        # a la sed. El contrato remoto sólo transporta VALORES (CE fija el umbral en 30
+        # para toda necesidad nueva del host: `NeedsSystem.sync_from_host`), así que la
+        # no-criticidad se expresa por el canal del valor: se saturan a 100 mientras la
+        # sed manda, y por encima del umbral crítico (31) el resto del tiempo. Así se
+        # respeta la prioridad «lo que mata más rápido va primero» sin tocar CE.
+        sed_manda = float(h.sed) >= SED_DESPIERTA
+
+        def secundaria(valor: float) -> float:
+            if sed_manda:
+                return 100.0
+            return max(31.0, claro(valor))
+
+        # La curiosidad sólo empuja (y puede volverse apremiante) cuando el cuerpo está
+        # cubierto y hay algo concreto que probar; si no, se satura (no compite).
+        curiosidad_urgente = (
+            float(h.sed) < UMBRAL_SED
+            and float(h.hambre) < UMBRAL_HAMBRE
+            and float(h.energia) > UMBRAL_ENERGIA
+            and self._idea_para_probar(sim, h) is not None
+        )
+        curiosidad_valor = (
+            claro(self._curiosidad_de(sim, h))
+            if curiosidad_urgente and not sed_manda
+            else secundaria(self._curiosidad_de(sim, h))
+        )
+
+        tiene_herramienta = any(sim.tiene(h, a) for a in sorted(sim.armas)) if sim.armas else False
+        ganas_familia = self._ganas_de_familia(sim, h)
+
         return {
             "sed": claro(100.0 - float(h.sed)),
             "hambre": claro(100.0 - float(h.hambre)),
@@ -267,6 +312,13 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
             # al fuego) sea un objetivo planificable; sin este dato, CE no podía formar
             # `satisfy_calor` y la capacidad de calentarse quedaba inalcanzable.
             "calor": claro(100.0 - 100.0 * frio),
+            # Secundarias que habilitan los objetivos sociales, de familia, de herramientas
+            # y de invención. Sin ellas, CE no forma esos objetivos aunque el catálogo las
+            # sirva (goal_selection sólo crea metas para necesidades presentes).
+            COMPANIA: secundaria(self._compania_de(sim, h)),
+            HERRAMIENTAS: secundaria(100.0 if tiene_herramienta else 35.0),
+            FAMILIA: secundaria(max(0.0, 100.0 - 50.0 * ganas_familia)),
+            CURIOSIDAD: curiosidad_valor,
         }
 
     def _observacion_remota(self, sim: Simulacion, h: HabitanteSim, brain_id: str) -> dict[str, Any]:
@@ -298,10 +350,15 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         # si las recalcula, anota el mundo de después en vez del de antes (y las paga dos veces).
         self._creencias_vigentes[h.id] = (float(sim.t), creencias)
 
-        # Encolar percepción (no bloquea el tick). El contenido viaja en la observación;
-        # las creencias de dominio se adjuntan como metadata del hecho de posición.
+        # Encolar percepción (no bloquea el tick). El contenido viaja en la observación.
+        # Las creencias de dominio (lo que el planificador necesita y CE no puede deducir
+        # de la percepción) viajan en el canal oficial `world_state` del contrato CE, que
+        # el runtime HTTP inyecta como `extra_state` en `brain.tick`. NO van en
+        # `facts[*].metadata`: `facts` queda exclusivamente para percepciones y hechos
+        # observados. Cada observación transporta sólo las creencias de ESTE cerebro
+        # (aislamiento entre habitantes); `_creencias` ya se calcula por habitante.
         obs = self._observacion_remota(sim, h, brain_id)
-        obs["facts"][0]["metadata"] = {"creencias": creencias}
+        obs["world_state"] = creencias
         self._adapter.enviar_observacion(brain_id, obs)
 
         # Entregar la propuesta más NUEVA; las rancias (tick viejo) se marcan EXPIRED
@@ -326,18 +383,44 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         {"explore", "move_to", "gather", "drink", "eat", "rest", "warm"}
     )
 
+    # Activa el catálogo local completo (30 capacidades) sólo cuando el contrato CE
+    # `world_state` está disponible y se pide explícitamente. Por defecto se mantiene el
+    # catálogo abstracto histórico (8 capacidades) para NO cambiar producción: el
+    # reemplazo de 30 capacidades no se activa automáticamente.
+    _ENV_CATALOGO_LOCAL = "MUNDO_VIVO_CATALOGO_REMOTO"
+
     @staticmethod
     def _catalogo_capacidades() -> list[dict[str, Any]]:
-        """Catálogo REAL de capacidades que MV ejecuta (fuente de verdad del host).
+        """Catálogo de capacidades que MV publica en CE (fuente de verdad del host).
+
+        Por defecto devuelve el catálogo abstracto histórico (8 capacidades: drink, eat,
+        rest, warm, gather, move_to, explore, wait), que es el que la producción conoce y
+        el adaptador traduce con `_traducir_abstracta`. No cambia el comportamiento en
+        producción.
+
+        Con `MUNDO_VIVO_CATALOGO_REMOTO=local30` devuelve EXACTAMENTE el catálogo del
+        cerebro embebido (`CerebroCognitivo._catalogo`, 30 capacidades con nombres
+        locales), serializado al formato JSON de `POST /brains/{id}/capabilities`. No se
+        duplica ni reimplementa: se reutiliza la misma fuente, así las cadenas
+        (cazar→cocinar→comer, juntar_material→fabricar, juntar_para_inventar→inventar) y
+        sus precondiciones/efectos viajan idénticas y los traductores físicos heredados
+        (`_t_*`) las ejecutan. Ese reemplazo NO se activa hasta confirmar que el contrato
+        CE `world_state` está corregido y disponible (las precondiciones de dominio
+        viajan por `world_state`, ver `decidir`).
+        """
+        if os.environ.get(CerebroCognitivoRemoto._ENV_CATALOGO_LOCAL, "").strip().lower() == "local30":
+            catalogo = CerebroCognitivo._catalogo()
+            return [cap.to_dict() for cap in catalogo.capabilities.values()]
+        return CerebroCognitivoRemoto._catalogo_abstracto_legacy()
+
+    @staticmethod
+    def _catalogo_abstracto_legacy() -> list[dict[str, Any]]:
+        """Catálogo abstracto histórico (8 capacidades) — comportamiento de producción.
 
         Cada entrada es una acción abstracta que `_traducir_abstracta` mapea a una
-        operación física real del motor: drink→beber, eat→comer/juntar, rest→dormir,
-        warm→calentarse, gather→beber/comer/juntar, move_to→ir, explore→ir-explorando,
-        wait→esperar. No se declaran capacidades decorativas ni efectos que el motor no
-        produzca. Las claves simbólicas (resource_visible, resource_known,
-        need_satisfied, idle, novelty) son el contrato de planificación de CE;
-        `needs`/`excludes` son las necesidades del cuerpo que MV comunica (sed, hambre,
-        energy/rest, calor).
+        operación física real del motor. Es el catálogo que la producción conoce; se
+        conserva como opción por defecto mientras el reemplazo de 30 capacidades no se
+        active (ver `_catalogo_capacidades`).
         """
         RV, RK, NS = "resource_visible", "resource_known", "need_satisfied"
         return [
@@ -402,12 +485,68 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         if tipo == "rest":
             return {"tipo": "dormir", "min": sim.rng_cerebro.randint(240, 420)}
         if tipo == "warm":
-            # Calentarse es quedarse al lado del fuego: el motor calienta a quien esté
-            # en el radio. `resource_visible` (fuego) garantiza que hay fogata cerca; si
-            # por lo que sea no la hay, no se espera en vano (CE replanifica).
-            if sim.fogata_cerca(h, sim.celdas(400.0)) is None:
-                return None
+            return self._calentarse(sim, h)
+        return None
+
+    def _calentarse(self, sim, h) -> Optional[dict]:
+        """Ejecuta `warm`: si ya está en zona térmica efectiva se queda; si no, va a una celda
+        calentada por una fogata encendida (ortogonal preferida, esquina si no), respetando
+        caminabilidad, obstáculos y sin pisar la celda del fuego ni la de otro habitante.
+
+        Devuelve None (⇒ CE replanifica, sin falso éxito) si no hay fogata encendida, ninguna
+        celda alcanzable, o la mejor celda es la que ya ocupa.
+        """
+        from mundo_vivo.motor.fabricacion import FUEGO_3X3_COMODO  # fracción de "zona efectiva"
+
+        tope = float((sim.estructuras.get("fogata") or {}).get("provee", {}).get("calor_C", 600)) or 600.0
+        comodo = FUEGO_3X3_COMODO * tope
+        if sim._grados_en(h.x, h.y, trabajo=False) >= comodo:
+            # Ya se está calentando (centro u ortogonal): quedarse quieto al fuego.
             return {"tipo": "esperar", "min": 30, "motivo": "calentarse"}
+
+        destino = self._celda_calida_alcance(sim, h, comodo)
+        if destino is None:
+            return None
+        if int(round(destino[0])) == int(round(h.x)) and int(round(destino[1])) == int(round(h.y)):
+            return None   # ya está en esa celda pero no calienta: no fingir éxito
+        return {"tipo": "ir", "destino": destino, "motivo": "va al fuego"}
+
+    def _celda_calida_alcance(self, sim, h, comodo: float):
+        """Mejor celda de la zona 3×3 de una fogata encendida a la que valga la pena ir.
+
+        Prioriza ortogonales (aporte alto, ≥ `comodo`) sobre esquinas (aporte medio); evita
+        la celda del fuego, celdas no caminables, y celdas ocupadas o ya elegidas por otro
+        habitante. Devuelve (x,y) o None.
+        """
+        encendidas = [f for f in sim.fogatas if f.get("hasta", 0.0) > sim.t]
+        if not encendidas:
+            return None
+        encendidas.sort(key=lambda f: math_hypot(f["x"] - h.x, f["y"] - h.y))
+
+        def ocupada(tx, ty):
+            for o in sim.habitantes.values():
+                if o.id == h.id or not getattr(o, "vivo", True):
+                    continue
+                if math_hypot(o.x - tx, o.y - ty) < 1.0:
+                    return True
+                camino = getattr(o, "camino", None)
+                if camino and int(camino[-1][0]) == tx and int(camino[-1][1]) == ty:
+                    return True
+            return False
+
+        # Offset por prioridad: 4 ortogonales, luego 4 esquinas. Nunca el centro (el fuego).
+        offsets = [(0, -1), (0, 1), (-1, 0), (1, 0),
+                   (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        for f in encendidas:
+            cx, cy = int(round(f["x"])), int(round(f["y"]))
+            for ox, oy in offsets:
+                tx, ty = cx + ox, cy + oy
+                if not sim.terreno.caminable(tx, ty) or ocupada(tx, ty):
+                    continue
+                # Rechaza celdas sin camino real (respeta obstáculos y navegación).
+                if sim.terreno.buscar_camino((int(h.x), int(h.y)), (tx, ty), sim.nodos_camino) is None:
+                    continue
+                return (float(tx), float(ty))
         return None
 
     def _destino_de_parametros(self, params: dict):
@@ -460,6 +599,18 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         # `decisiones` vacía, que es de donde la ficha saca «lo que pensó». No se
         # inventa nada: se guarda la propuesta que CE mandó, con su justificación.
         self._anotar_decision(sim, h, _PropuestaRemota(propuesta), ok, texto)
+        # La compañía se satisface habiendo interactuado, no por estar cerca (igual que
+        # el cerebro embebido en su `registrar_resultado`): se registra el tick de la
+        # última charla tras una interacción social exitosa, para que `_compania_de`
+        # (heredado) la lea y la necesidad de compañía baje de verdad.
+        if ok and propuesta.get("action_type") in (
+            "hablar",
+            "ensenar",
+            "proponer_hijo",
+            "responder_propuesta",
+        ):
+            self._ultima_charla[h.id] = float(sim.t)
+            self._charlas += 1
 
     # ---------------------------------------------------------- ciclo de vida / estado
     def guardar_cerebros(self) -> None:
@@ -472,6 +623,8 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
     def olvidar(self, h_id: int) -> None:
         self._ultima_propuesta.pop(h_id, None)
         self._ultimo_tick.pop(h_id, None)
+        # Si no, queda una entrada por cada muerto, para siempre (igual que el embebido).
+        self._ultima_charla.pop(h_id, None)
 
     def pendientes(self) -> int:
         return self._adapter.pendientes()

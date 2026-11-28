@@ -18,6 +18,7 @@ class ClienteFalso:
 
     def __init__(self):
         self.obs = []
+        self.obs_full = []         # observaciones COMPLETAS enviadas (lo que recibe CE)
         self.res = []
         self.acks = []
         self.fail_once = set()
@@ -70,6 +71,7 @@ class ClienteFalso:
         if self.slow:
             time.sleep(self.slow)
         self.obs.append((brain_id, client_seq))
+        self.obs_full.append((brain_id, dict(observation)))
 
     def send_result(self, brain_id, result, *, client_id, client_seq):
         self.res.append((brain_id, client_seq, result))
@@ -125,6 +127,28 @@ def _adaptador(cliente):
     a = MundoVivoRemoteAdapter("http://x", client_id="w", poll_interval=0.02, cliente=cliente)
     a.start()
     return a
+
+
+import contextlib
+import os as _os
+
+
+@contextlib.contextmanager
+def catalogo_local30():
+    """Activa `MUNDO_VIVO_CATALOGO_REMOTO=local30` (catálogo de 30) y restaura el valor.
+
+    El reemplazo de 30 capacidades NO es el default en producción; los tests que
+    verifican la correspondencia con el catálogo local lo piden explícitamente.
+    """
+    previo = _os.environ.get("MUNDO_VIVO_CATALOGO_REMOTO")
+    _os.environ["MUNDO_VIVO_CATALOGO_REMOTO"] = "local30"
+    try:
+        yield
+    finally:
+        if previo is None:
+            _os.environ.pop("MUNDO_VIVO_CATALOGO_REMOTO", None)
+        else:
+            _os.environ["MUNDO_VIVO_CATALOGO_REMOTO"] = previo
 
 
 def test_envio_no_bloquea_el_tick():
@@ -320,6 +344,8 @@ def test_integracion_real_ce_abstracta_mv_traduce():
         cerebro._ultimo_tick = {}
         cerebro._world_uid = "mv-real"
         cerebro._rechazos_obsoletos = 0
+        cerebro._ultima_charla = {}
+        cerebro._charlas = 0
 
         sim, h = _sim_y_habitante(sed=80.0)  # sed alta → CE prioriza drink/gather
         # CE necesita la observación con needs host-driven para decidir beber.
@@ -1099,6 +1125,8 @@ def test_circuito_supervivencia_ce_drink_real_mv_ejecuta_y_recupera_sed():
         cerebro._ultimo_tick = {}
         cerebro._world_uid = "mv-survival"
         cerebro._rechazos_obsoletos = 0
+        cerebro._ultima_charla = {}
+        cerebro._charlas = 0
 
         sim, h = _sim_y_habitante(sed=85.0)
         agua = sim.agua_cercana(h, sim.celdas(2000.0))
@@ -1306,7 +1334,7 @@ def test_rest_queda_acotado_al_rango_del_contrato():
 
 
 def test_las_demas_necesidades_no_cambian():
-    """Agregar `rest` no toca sed/hambre/energy/salud ni agrega nombres de más."""
+    """Las del cuerpo conservan su valor; se suman las 4 secundarias sin renombrar."""
     cliente = ClienteFalso()
     cerebro = _cerebro_remoto_con_cliente(cliente)
     try:
@@ -1317,7 +1345,38 @@ def test_las_demas_necesidades_no_cambian():
         assert needs["energy"] == 70.0        # directa, nombre canónico
         assert needs["salud"] == 80.0         # directa
         assert "energia" not in needs, "el nombre interno de MV no viaja"
-        assert set(needs) == {"sed", "hambre", "energy", "rest", "salud", "calor"}
+        # Paridad de necesidades: cuerpo (6) + secundarias (4) que habilitan los goals
+        # sociales/familia/herramientas/curiosidad en CE.
+        assert set(needs) == {
+            "sed", "hambre", "energy", "rest", "salud", "calor",
+            "compania", "herramientas", "familia", "curiosidad",
+        }
+    finally:
+        cerebro.cerrar()
+
+
+def test_necesidades_secundarias_no_criticas_con_sed_manda():
+    """Con sed mortal, las secundarias no compiten (canal valor): quedan ≥ umbral CE.
+
+    Réplica del «lo que mata más rápido va primero» del embebido: `NUNCA_CRITICA` no
+    viaja por el contrato remoto (CE fija umbral 30), así que se saturan a 100 mientras
+    `sed >= SED_DESPIERTA`. Así ninguna secundaria cae a ≤30 y le gana la puja a la sed.
+    """
+    from mundo_vivo.agentes.cerebro_cognitivo import SED_DESPIERTA
+
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        # sed 80 (≥ SED_DESPIERTA) manda: secundarias a 100 (> 30, no crítico en CE).
+        sim, h = _sim_y_habitante(sed=80.0, hambre=10.0, energia=5.0)
+        needs = cerebro._observacion_remota(sim, h, "b1")["needs"]
+        for k in ("compania", "herramientas", "familia", "curiosidad"):
+            assert needs[k] == 100.0, f"{k} debe saturarse mientras la sed manda"
+        # Sin sed mortal, las secundarias pueden bajar pero siguen > 30 (no crítico).
+        sim2, h2 = _sim_y_habitante(sed=10.0, hambre=10.0, energia=90.0)
+        needs2 = cerebro._observacion_remota(sim2, h2, "b1")["needs"]
+        for k in ("compania", "herramientas", "familia"):
+            assert needs2[k] > 30.0, f"{k} nunca debe volverse crítica por el canal valor"
     finally:
         cerebro.cerrar()
 
@@ -1545,23 +1604,34 @@ def test_mundos_nuevos_nacen_conectados_a_ce():
 
 # ---------------------------------------------------------------- catálogo de capacidades
 def test_catalogo_capacidades_reales_son_las_ejecutables():
-    """El catálogo declara sólo acciones que el motor ejecuta de verdad (8 abstractas)."""
+    """El catálogo remoto ES el catálogo del cerebro embebido (paridad exacta).
+
+    No se declara un vocabulario aparte: se serializa `CerebroCognitivo._catalogo()`
+    (30 capacidades con nombres locales), de modo que cada capacidad que CE puede
+    proponer tiene traductor físico en MV y viceversa. Se verifica que:
+      - coincide 1:1 con el catálogo local (mismos nombres, needs y effects), y
+      - cada nombre es traducible por el adaptador (está en `_TRADUCTORES` o hereda
+        un `_t_*`), nunca cae en `accion_invalida`.
+    """
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
     from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
 
-    caps = CerebroCognitivoRemoto._catalogo_capacidades()
-    nombres = {c["name"] for c in caps}
-    assert nombres == {"drink", "eat", "rest", "warm", "gather", "move_to", "explore", "wait"}
-    # cada capacidad lleva needs/excludes coherentes con el cuerpo que MV comunica
+    with catalogo_local30():
+        caps = CerebroCognitivoRemoto._catalogo_capacidades()
+    local = CerebroCognitivo._catalogo()
+    esperado = [cap.to_dict() for cap in local.capabilities.values()]
+    assert caps == esperado, "el catálogo remoto debe ser idéntico al local (misma fuente)"
+
+    # Toda capacidad declarada es ejecutable: su nombre tiene traductor en el adaptador.
     por_nombre = {c["name"]: c for c in caps}
-    assert por_nombre["drink"]["needs"] == ["sed"]
-    assert por_nombre["eat"]["needs"] == ["hambre"]
-    assert por_nombre["rest"]["needs"] == ["rest", "energy"]
-    assert por_nombre["warm"]["needs"] == ["calor"]
-    # todas usan claves simbólicas del contrato de CE, no ids de ítems de MV
-    simbolos = {"resource_visible", "resource_known", "need_satisfied", "idle", "novelty"}
-    for c in caps:
-        assert set(c["preconditions"]) <= simbolos
-        assert set(c["effects"]) <= simbolos
+    assert "beber" in por_nombre and por_nombre["beber"]["needs"] == ["sed"]
+    assert "calentarse" in por_nombre and por_nombre["calentarse"]["needs"] == ["calor"]
+    # Las capacidades sociales declaran el effect que habilita el goal social en CE.
+    assert "social_contact" in por_nombre["hablar"]["effects"]
+    for nombre in por_nombre:
+        assert nombre in CerebroCognitivo._TRADUCTORES or hasattr(
+            CerebroCognitivoRemoto, f"_t_{nombre}"
+        ), f"capacidad sin traductor físico: {nombre}"
 
 
 def test_registrar_capacidades_post_y_verifica_get():
@@ -1619,27 +1689,26 @@ def test_alta_habitante_registra_catalogo_en_ce():
     cerebro = _cerebro_remoto_con_cliente(cliente)
     try:
         sim, h = _sim_y_habitante()
-        assert cerebro.registrar_habitante(sim, h) in ("registrado", "ya_existia")
+        with catalogo_local30():
+            assert cerebro.registrar_habitante(sim, h) in ("registrado", "ya_existia")
         bid = cerebro._brain_id(sim, h)
         assert bid in cliente.capacidades
         nombres = {c["name"] for c in cliente.capacidades[bid]}
-        assert {"drink", "eat", "rest"} <= nombres
+        assert {"beber", "comer", "dormir"} <= nombres
     finally:
         cerebro.cerrar()
 
 
-# ------------------------------------------------ catálogo ampliado: warm (calor)
-def test_catalogo_incluye_warm_para_calentarse():
-    """El catálogo real suma `warm` (calentarse al fuego), ejecutable y con need `calor`."""
+# ------------------------------------------------ catálogo ampliado: calentarse (calor)
+def test_catalogo_incluye_calentarse_para_calor():
+    """El catálogo real incluye `calentarse` (fuego), ejecutable y con need `calor`."""
     from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
 
-    caps = CerebroCognitivoRemoto._catalogo_capacidades()
+    with catalogo_local30():
+        caps = CerebroCognitivoRemoto._catalogo_capacidades()
     por_nombre = {c["name"]: c for c in caps}
-    assert "warm" in por_nombre
-    assert por_nombre["warm"]["needs"] == ["calor"]
-    # warm se apoya en el mismo contrato genérico que drink/eat (resource_visible).
-    assert por_nombre["warm"]["preconditions"] == {"resource_visible": True}
-    assert por_nombre["warm"]["effects"] == {"need_satisfied": True}
+    assert "calentarse" in por_nombre
+    assert por_nombre["calentarse"]["needs"] == ["calor"]
 
 
 def test_necesidades_incluye_calor_real_del_frio():
@@ -1659,41 +1728,257 @@ def test_necesidades_incluye_calor_real_del_frio():
         cerebro.cerrar()
 
 
-def test_traducir_warm_espera_al_fuego_o_replanifica():
-    """warm→esperar 30 al lado del fuego; sin fogata devuelve None (CE replanifica)."""
-    class _SimFuego:
-        def __init__(self, hay):
-            self.hay = hay
-
-        def celdas(self, m):
-            return 8
-
-        def fogata_cerca(self, h, r):
-            return {"x": 1, "y": 1} if self.hay else None
-
-    class _Hab:
-        x, y = 0.0, 0.0
-
-    cliente = ClienteFalso()
-    cerebro = _cerebro_remoto_con_cliente(cliente)
-    try:
-        con = cerebro._traducir_abstracta(_SimFuego(True), _Hab(), "warm", {}, "satisfy_calor")
-        assert con == {"tipo": "esperar", "min": 30, "motivo": "calentarse"}
-        sin = cerebro._traducir_abstracta(_SimFuego(False), _Hab(), "warm", {}, "satisfy_calor")
-        assert sin is None
-    finally:
-        cerebro.cerrar()
-
-
-def test_alta_registra_catalogo_completo_con_warm():
-    """El alta publica el catálogo ampliado (8 capacidades, warm incluida) en CE."""
+def test_traducir_warm_va_a_zona_calida_o_se_queda():
+    """warm: en zona térmica efectiva espera; fuera, va a una celda 3×3; sin fuego, None."""
     cliente = ClienteFalso()
     cerebro = _cerebro_remoto_con_cliente(cliente)
     try:
         sim, h = _sim_y_habitante()
-        assert cerebro.registrar_habitante(sim, h) in ("registrado", "ya_existia")
-        bid = cerebro._brain_id(sim, h)
-        nombres = {c["name"] for c in cliente.capacidades[bid]}
-        assert {"drink", "eat", "rest", "warm", "gather", "move_to", "explore", "wait"} <= nombres
+        sim.ajustes["modulos"]["frio"] = True
+        sim.ajustes["modulos"]["fauna"] = False
+        sim.habitantes[h.id] = h
+        cx, cy = 30, 30
+        for yy in range(cy - 2, cy + 3):
+            for xx in range(cx - 2, cx + 3):
+                sim.terreno.temperatura[yy, xx] = -12.0
+
+        # Sin fogata encendida → replanifica (no finge éxito).
+        assert cerebro._traducir_abstracta(sim, h, "warm", {}, "satisfy_calor") is None
+
+        sim.fogatas.append({"x": float(cx), "y": float(cy), "hasta": sim.t + 1e6, "dueno": 1})
+
+        # Centro de la zona (aporte 1.0 ≥ 0.5) → se queda al fuego.
+        h.x, h.y = float(cx), float(cy)
+        assert cerebro._traducir_abstracta(sim, h, "warm", {}, "satisfy_calor") == {
+            "tipo": "esperar", "min": 30, "motivo": "calentarse"}
+
+        # Ortogonal (aporte 0.66 ≥ 0.5) → también zona efectiva, se queda.
+        h.x, h.y = float(cx), float(cy + 1)
+        assert cerebro._traducir_abstracta(
+            sim, h, "warm", {}, "satisfy_calor")["tipo"] == "esperar"
+
+        # Fuera de la 3×3 (exterior) → va a una celda de la zona térmica.
+        h.x, h.y = float(cx + 2), float(cy)
+        accion = cerebro._traducir_abstracta(sim, h, "warm", {}, "satisfy_calor")
+        assert accion["tipo"] == "ir"
+        tx, ty = (int(round(v)) for v in accion["destino"])
+        assert max(abs(tx - cx), abs(ty - cy)) <= 1, "el destino cae dentro de la 3×3"
+        assert sim.terreno.caminable(tx, ty), "no manda a una celda no caminable"
+        assert (tx, ty) != (cx, cy), "no manda a la celda del propio fuego"
     finally:
         cerebro.cerrar()
+
+
+def test_alta_registra_catalogo_completo_con_calentarse():
+    """El alta publica el catálogo completo del embebido (30 capacidades) en CE."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        with catalogo_local30():
+            assert cerebro.registrar_habitante(sim, h) in ("registrado", "ya_existia")
+        bid = cerebro._brain_id(sim, h)
+        nombres = {c["name"] for c in cliente.capacidades[bid]}
+        # Paridad: están las locales de supervivencia, sociales, fabricación e invención.
+        assert {
+            "beber", "comer", "dormir", "calentarse",
+            "hablar", "ensenar", "proponer_hijo",
+            "fabricar", "juntar_material", "inventar", "juntar_para_inventar",
+        } <= nombres
+    finally:
+        cerebro.cerrar()
+
+
+# ------------------------------------------- pensamiento: destino sólo si la acción se mueve
+def _prop(action_type, goal_id, target):
+    """Propuesta mínima con la interfaz que usa `_pensamiento_de`."""
+    from types import SimpleNamespace
+    return SimpleNamespace(action_type=action_type, goal_id=goal_id,
+                           parameters={"target": target} if target is not None else {})
+
+
+def test_pensamiento_rest_omite_destino():
+    """El caso auditado: `rest` con target `comida` NO debe decir «voy por comida»."""
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    t = CerebroCognitivo._pensamiento_de(_prop("rest", "satisfy_energy", "comida"))
+    assert "voy por" not in t, t
+    assert "me voy a acostar" in t, t
+
+
+def test_pensamiento_wait_omite_destino():
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    t = CerebroCognitivo._pensamiento_de(_prop("wait", None, "comida"))
+    assert "voy por" not in t, t
+
+
+def test_pensamiento_esperar_omite_destino():
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    t = CerebroCognitivo._pensamiento_de(_prop("esperar", None, "agua"))
+    assert "voy por" not in t, t
+
+
+def test_pensamiento_drink_conserva_destino():
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    t = CerebroCognitivo._pensamiento_de(_prop("drink", "satisfy_sed", "agua"))
+    assert "voy por agua" in t, t
+
+
+def test_pensamiento_eat_conserva_destino():
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    t = CerebroCognitivo._pensamiento_de(_prop("eat", "satisfy_hambre", "comida"))
+    assert "voy por comida" in t, t
+
+
+def test_pensamiento_catalogo_respeta_semantica():
+    """Las que se desplazan conservan el destino; las que no, lo omiten."""
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    for a in ("gather", "move_to", "explore", "ir", "juntar", "cocinar"):
+        assert "voy por" in CerebroCognitivo._pensamiento_de(_prop(a, None, "x")), a
+    for a in ("rest", "wait", "esperar", "dormir"):
+        assert "voy por" not in CerebroCognitivo._pensamiento_de(_prop(a, None, "x")), a
+
+
+# ------------------------------------- world_state: canal oficial de creencias del host
+def _obs_para_habitante(cerebro, cliente, sim, h, previas):
+    """Corre un `decidir` y devuelve la observación REAL enviada al cliente para `h`.
+
+    No inspecciona `last_observation`: lee lo que el adaptador entregó al cliente
+    remoto (`cliente.obs_full`), que es exactamente lo que recibe el servicio CE.
+    """
+    cerebro.decidir(sim, h)
+    bid = cerebro._brain_id(sim, h)
+    assert _esperar(lambda: len(cliente.obs_full) > previas), "el adaptador debe enviar la observación"
+    for b, obs in reversed(cliente.obs_full):
+        if b == bid:
+            return obs
+    raise AssertionError("no se encontró la observación del cerebro esperado")
+
+
+def test_world_state_lleva_las_creencias_del_host():
+    """La observación remota transporta las creencias en `world_state` (top-level)."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        sim.habitantes[h.id] = h
+        obs = _obs_para_habitante(cerebro, cliente, sim, h, 0)
+        assert "world_state" in obs, "las creencias deben ir en world_state"
+        esperadas = cerebro._creencias(sim, h)
+        assert obs["world_state"] == esperadas
+    finally:
+        cerebro.cerrar()
+
+
+def test_world_state_no_duplicado_en_facts_metadata():
+    """Las creencias NO viajan en facts[*].metadata (facts queda sólo percepciones)."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        sim.habitantes[h.id] = h
+        obs = _obs_para_habitante(cerebro, cliente, sim, h, 0)
+        for hecho in obs["facts"]:
+            metadata = hecho.get("metadata") or {}
+            assert "creencias" not in metadata, "facts.metadata no debe cargar creencias (van por world_state)"
+    finally:
+        cerebro.cerrar()
+
+
+def test_dos_habitantes_reciben_contextos_independientes():
+    """Cada observación lleva sólo las creencias de su propio cerebro (aislamiento)."""
+    from mundo_vivo.agentes.cerebro_cognitivo import SED_DESPIERTA
+    from mundo_vivo.motor.simulacion import HabitanteSim
+
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h1 = _sim_y_habitante(sed=85.0)          # sed mortal -> puede_dormir False
+        h2 = HabitanteSim(2, "Bruno", 12.0, 12.0, sed=10.0, energia=90.0)  # puede_dormir True
+        sim.habitantes[h1.id] = h1
+        sim.habitantes[h2.id] = h2
+        obs1 = _obs_para_habitante(cerebro, cliente, sim, h1, 0)
+        obs2 = _obs_para_habitante(cerebro, cliente, sim, h2, 1)
+        # Cada world_state refleja su propio cuerpo, no el del otro.
+        assert obs1["world_state"]["puede_dormir"] is False
+        assert obs2["world_state"]["puede_dormir"] is True
+        # Y cada observación tiene exactamente sus 26 creencias (mismo conjunto de claves).
+        assert set(obs1["world_state"]) == set(cerebro._creencias(sim, h1))
+        assert set(obs2["world_state"]) == set(cerebro._creencias(sim, h2))
+    finally:
+        cerebro.cerrar()
+
+
+def test_las_26_creencias_se_conservan_exactas():
+    """Nombres y valores de las 26 creencias se conservan sin renombrar ni inventar."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        sim.habitantes[h.id] = h
+        obs = _obs_para_habitante(cerebro, cliente, sim, h, 0)
+        originales = cerebro._creencias(sim, h)
+        assert len(originales) == 26
+        assert obs["world_state"] == originales            # mismos nombres y valores exactos
+        assert all(type(v) is bool for v in obs["world_state"].values())
+    finally:
+        cerebro.cerrar()
+
+
+def test_observacion_sin_creencias_mantiene_compatibilidad():
+    """`_observacion_remota` no inyecta world_state; una obs sin él sigue siendo válida.
+
+    El world_state se agrega sólo en `decidir`. Quien use `_observacion_remota` a secas
+    (p. ej. tests o caminos previos) obtiene una observación sin world_state, y CE la
+    acepta (compatibilidad hacia atrás: `_extra_state_from` -> None).
+    """
+    from cognitive_engine.core.contracts import Observation
+    from cognitive_engine.api.runtime import _extra_state_from
+
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        obs = cerebro._observacion_remota(sim, h, "b1")
+        assert "world_state" not in obs
+        # CE construye la observación sin world_state y el extra_state queda vacío.
+        ob = Observation(brain_id="b1", tick=obs["tick"], needs=obs["needs"])
+        assert _extra_state_from(ob) is None
+    finally:
+        cerebro.cerrar()
+
+
+def test_world_state_coincide_con_el_contrato_ce():
+    """El world_state que envía MV valida contra el contrato de CE (tipos, límites, reservadas)."""
+    from cognitive_engine.core.contracts import validate_world_state, WORLD_STATE_RESERVED_KEYS
+
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        sim.habitantes[h.id] = h
+        obs = _obs_para_habitante(cerebro, cliente, sim, h, 0)
+        ws = obs["world_state"]
+        # Pasa la validación canónica de CE sin excepción (bool, ≤64 claves, sin reservadas).
+        assert validate_world_state(dict(ws)) == ws
+        assert not (set(ws) & WORLD_STATE_RESERVED_KEYS), "ninguna creencia invade claves reservadas de CE"
+    finally:
+        cerebro.cerrar()
+
+
+def test_catalogo_remoto_por_defecto_es_el_abstracto_de_produccion():
+    """Por defecto (sin flag) el catálogo remoto es el abstracto histórico (8), NO el de 30.
+
+    El reemplazo de 30 capacidades no se activa en producción hasta confirmar el contrato
+    CE; el default debe preservar el comportamiento conocido.
+    """
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    previo = _os.environ.pop("MUNDO_VIVO_CATALOGO_REMOTO", None)
+    try:
+        caps = CerebroCognitivoRemoto._catalogo_capacidades()
+    finally:
+        if previo is not None:
+            _os.environ["MUNDO_VIVO_CATALOGO_REMOTO"] = previo
+    nombres = {c["name"] for c in caps}
+    assert nombres == {"drink", "eat", "rest", "warm", "gather", "move_to", "explore", "wait"}
+    assert "beber" not in nombres, "el catálogo de 30 no debe estar activo por defecto"
