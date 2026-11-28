@@ -1,5 +1,30 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Entrada, creación de mundos y cognición visible
+
+### Nuevo
+- **Pantalla de bienvenida**: con cero mundos ya no hay un cartel suelto sobre un lienzo negro. Hay un paisaje ilustrado (SVG dibujado en el propio HTML, sin archivos ni dependencias) que se mueve despacio —sol, nubes, agua, pasto, luciérnagas— y dos salidas claras: crear el primer mundo o abrir el menú de mundos. Respeta `prefers-reduced-motion`.
+- **Cognición del habitante en la ficha**: `GET /api/mundos/{mundo}/habitantes/{id}/cognicion` lee de Cognitive Engine lo que el cerebro recuerda (memoria episódica, semántica y espacial, habilidades y objetivo actual) por las rutas de lectura que el servicio **ya publica**, sin duplicar ese estado ni tocar CE. Si no se puede preguntar, la ficha dice eso; las secciones vuelven `null`, nunca `[]`.
+- **Pantalla de carga con estados reales**: fases `preparando`, `generando`, `poblando`, `listo` y `error` que manda el servidor. El porcentaje sólo se muestra mientras el generador informa avance de verdad; cuando no informa (poblar el mundo), la barra pasa a indeterminada en vez de quedarse clavada en 100%. Ilustración propia de una semilla germinando.
+
+### Arreglado
+- **El menú de mundos ya no deja botones muertos**: sin mundos, exportar y eliminar quedan deshabilitados y el panel explica que todavía no hay ninguno, en vez de mostrar un selector vacío y botones que no responden.
+- **Vitales en tiempo real**: las barras de la ficha se pintaban una sola vez, al pedir `/habitantes/{id}`, y se quedaban congeladas mientras el cuerpo seguía cambiando. Ahora siguen el estado que ya llega por WebSocket.
+- **Decisiones anotadas en modo remoto**: el override de `registrar_resultado` no llamaba a `_anotar_decision`, así que la tabla `decisiones` quedaba vacía (875 decisiones y cero filas en el mundo `das`) y «Lo que pensó» no podía mostrar nada. Se anota la propuesta que CE mandó, con su objetivo y su confianza; `_PropuestaRemota` conserva además la justificación que antes se descartaba.
+- **El panel de cerebro dice la verdad con cognición remota**: mostraba «Modelo de lenguaje apagado», que es de otro cerebro. Ahora informa decisiones recibidas, cola, descartes por llegar tarde y errores de conexión reales.
+- **Pensamiento en castellano**: el vocabulario abstracto de CE (`drink`, `rest`, `explore`) se cuenta como lo contaría la persona, sin jerga de planificador.
+
+### Cambiado
+- **La conexión con Cognitive Engine es automática**: desaparece el checkbox del modal. `NuevoMundo.conectar_cca` pasa a `True` por defecto y el cliente lo manda explícito; el campo sigue en el contrato para pedir lo contrario.
+- **El modal de creación ya no pide modelo de lenguaje**: `ajustes.modelo` lo lee el cerebro híbrido (`agentes/mente.py`), que un mundo nuevo no usa. El campo sigue en Ajustes, que es donde configura algo real. Semilla, tamaño, nombre y población se conservan.
+- **El error de creación no se cierra solo**: queda el motivo en pantalla y un botón para volver, en vez de desaparecer a los 6 segundos.
+
+### Verificación
+- 18 pruebas nuevas: 9 en `tests/js/shell.test.cjs` (bienvenida sin imágenes externas, movimiento reducido, menú sin botones muertos, modal sin CE ni modelo, fases reales sin porcentajes inventados, vitales en vivo, cognición que distingue vacío de incontactable) y 9 en `tests/test_cerebro_remoto.py` (propuesta con confianza y justificación, decisión anotada contra un mundo real en disco, pensamiento sin jerga, rutas de cognición de sólo lectura, sección desconocida, CE caído, conexión por defecto).
+- 473 pruebas de Python y 134 de JS pasan. Los 2 fallos y los 13 módulos que no colectan son previos e idénticos en la rama base.
+- Revisión en navegador con el servidor real: bienvenida con cero mundos, menú vacío con botones deshabilitados, creación de 1024 y 2048 con fases reales («Levantando el relieve» 2%, «Sembrando los biomas» 68%), nombre duplicado resuelto por el servidor como `grande_2`, vitales con valores distintos entre barras, y el panel de cerebro informando «0 decisiones recibidas · ⚠ 378 errores de conexión» con el servicio de CE apagado.
+- No se tocó Cognitive Engine, ni el renderer, ni el diseño interior de la Etapa 3C.
+
 ## Sin publicar — El cerebro remoto deja de tener una necesidad fantasma de descanso
 
 ### Arreglado

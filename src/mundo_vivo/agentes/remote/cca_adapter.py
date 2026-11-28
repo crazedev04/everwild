@@ -234,6 +234,47 @@ class MundoVivoRemoteAdapter:
             self.errores += 1
             return None
 
+    # Rutas de LECTURA que el servicio CE ya publica y que su cliente todavía no
+    # envuelve en un método propio. Se consultan por la misma ruta documentada, con
+    # el mismo transporte (token, timeout y manejo de errores del cliente): no se
+    # abre un canal paralelo ni se toca nada del lado de CE.
+    SECCIONES_COGNICION: dict[str, str] = {
+        "episodic": "/brains/{bid}/memory/episodic",
+        "semantic": "/brains/{bid}/memory/semantic",
+        "spatial": "/brains/{bid}/memory/spatial",
+        "skills": "/brains/{bid}/skills",
+        "profile": "/brains/{bid}/profile",
+        "goal": "/brains/{bid}/goal",
+    }
+
+    def cognicion(self, brain_id: str, seccion: str, limite: int = 50) -> Optional[dict[str, Any]]:
+        """Lee una sección cognitiva de CE. `None` si no se pudo (nunca inventa datos).
+
+        Devolver `None` y no `{}` es a propósito: la interfaz tiene que poder decir
+        "no se pudo consultar" en vez de mostrar una lista vacía como si el habitante
+        no tuviera recuerdos.
+        """
+        plantilla = self.SECCIONES_COGNICION.get(seccion)
+        if plantilla is None:
+            return None
+        import urllib.parse
+
+        ruta = plantilla.format(bid=urllib.parse.quote(brain_id, safe=""))
+        if seccion in ("episodic", "semantic", "spatial", "skills"):
+            ruta += "?limit=%d" % max(1, min(500, int(limite)))
+        pedir = getattr(self._cliente, "_request", None)
+        if pedir is None:                     # cliente inyectado en pruebas: no hay transporte
+            return None
+        try:
+            return pedir("GET", ruta)
+        except CcaError as exc:
+            self.errores += 1
+            self._ultimo_error = f"{getattr(exc, 'status', '?')}: {exc}"
+            return None
+        except Exception:  # noqa: BLE001 - cliente inesperado: la ficha no puede romperse
+            self.errores += 1
+            return None
+
     # ---------------------------------------------------------- secuencia
     def _siguiente_seq(self, brain_id: str) -> int:
         with self._seq_lock:

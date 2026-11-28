@@ -37,7 +37,8 @@ class _PropuestaRemota:
     compatibilidad, sin inventar campos.
     """
 
-    __slots__ = ("action_type", "goal_id", "proposal_id", "tick", "parameters")
+    __slots__ = ("action_type", "goal_id", "proposal_id", "tick", "parameters",
+                 "confidence", "justification")
 
     def __init__(self, d: dict[str, Any]) -> None:
         payload = d.get("payload") if isinstance(d.get("payload"), dict) else {}
@@ -48,6 +49,10 @@ class _PropuestaRemota:
         self.proposal_id = d.get("proposal_id", payload.get("proposal_id"))
         self.tick = payload.get("tick", d.get("tick"))
         self.parameters = payload.get("parameters") or d.get("parameters") or {}
+        # El razonamiento viene en la propuesta y hasta ahora se tiraba: es lo único
+        # que CE cuenta de por qué eligió esto, y es lo que la ficha muestra.
+        self.confidence = payload.get("confidence", d.get("confidence"))
+        self.justification = payload.get("justification") or d.get("justification") or ""
 
 
 class CerebroCognitivoRemoto(CerebroCognitivo):
@@ -77,6 +82,11 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         self._ultimo_tick: dict[int, float] = {}
         self._world_uid = self._resolver_world_uid(con)
         self._rechazos_obsoletos = 0
+        # Lo que `_anotar_decision` del padre necesita y este cerebro no heredaba por
+        # no llamar a `super().__init__` (abriría la base cognitiva local).
+        self._anotaciones_fallidas = 0
+        self._ultimo_error_anotando = ""
+        self._creencias_vigentes: dict[int, tuple[float, dict[str, Any]]] = {}
 
     # ---------------------------------------------------------- identidad
     @staticmethod
@@ -274,6 +284,9 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         brain_id = self._brain_id(sim, h)
         self._adapter.registrar(brain_id)
         creencias = self._creencias(sim, h)
+        # Se guardan las de ESTE minuto: `_anotar_decision` corre después de ejecutar y,
+        # si las recalcula, anota el mundo de después en vez del de antes (y las paga dos veces).
+        self._creencias_vigentes[h.id] = (float(sim.t), creencias)
 
         # Encolar percepción (no bloquea el tick). El contenido viaja en la observación;
         # las creencias de dominio se adjuntan como metadata del hecho de posición.
@@ -392,6 +405,11 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
              "observable_changes": []},
             proposal_id=pid,
         )
+        # Dejar anotado QUÉ decidió y por qué. El padre lo hacía y este override lo
+        # había perdido: en el mundo `das` quedaron 875 decisiones tomadas con la tabla
+        # `decisiones` vacía, que es de donde la ficha saca «lo que pensó». No se
+        # inventa nada: se guarda la propuesta que CE mandó, con su justificación.
+        self._anotar_decision(sim, h, _PropuestaRemota(propuesta), ok, texto)
 
     # ---------------------------------------------------------- ciclo de vida / estado
     def guardar_cerebros(self) -> None:

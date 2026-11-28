@@ -20,10 +20,56 @@ body { margin: 0; overflow: hidden; font-family: var(--font-sans); }
 }
 #lienzo.arrastrando { cursor: grabbing; }
 
-#vacio { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; z-index: 30; }
+/* -------------------------------------------------- bienvenida (sin mundos)
+   Pantalla de entrada cuando todavía no hay nada que mirar. El fondo es una
+   ilustración dibujada en SVG en el propio HTML (nada de archivos ni librerías,
+   igual que los sprites) y se mueve despacio: sol que sube, nubes que cruzan,
+   agua que respira, pasto que se mece. Es el mundo, no un adorno de menú. */
+#vacio {
+  position: absolute; inset: 0; display: none; z-index: 30;
+  align-items: center; justify-content: center; padding: 24px;
+  overflow: hidden;
+}
 #vacio.visible { display: flex; }
-#vacio div { max-width: 440px; background: rgba(13, 22, 36, 0.95); border: 1px solid var(--border-subtle); border-top: 3px solid var(--gold); border-radius: var(--radius-md); padding: 28px 24px; box-shadow: var(--shadow-lg); }
-#vacio h2 { font: 700 22px/1.2 var(--font-display); margin: 0 0 8px; color: var(--gold); }
+
+#paisaje { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#paisaje .sol { animation: sol-sube 32s ease-in-out infinite alternate; transform-origin: center; }
+#paisaje .nube { animation: nube-cruza 64s linear infinite; }
+#paisaje .nube-2 { animation-duration: 95s; animation-delay: -30s; }
+#paisaje .nube-3 { animation-duration: 120s; animation-delay: -70s; }
+#paisaje .agua { animation: agua-respira 9s ease-in-out infinite; transform-origin: center; }
+#paisaje .pasto { animation: pasto-mece 7s ease-in-out infinite; transform-origin: bottom center; }
+#paisaje .pasto-2 { animation-duration: 9.5s; animation-delay: -2s; }
+#paisaje .pasto-3 { animation-duration: 11s; animation-delay: -4s; }
+#paisaje .bicho { animation: bicho-flota 18s ease-in-out infinite; }
+#paisaje .bicho-2 { animation-duration: 25s; animation-delay: -8s; }
+
+@keyframes sol-sube { from { transform: translateY(26px); } to { transform: translateY(-12px); } }
+@keyframes nube-cruza { from { transform: translateX(-26%); } to { transform: translateX(126%); } }
+@keyframes agua-respira { 0%, 100% { opacity: .55; } 50% { opacity: .9; } }
+@keyframes pasto-mece { 0%, 100% { transform: rotate(-2.5deg); } 50% { transform: rotate(2.5deg); } }
+@keyframes bicho-flota {
+  0%, 100% { transform: translate(0, 0); }
+  25% { transform: translate(18px, -12px); }
+  50% { transform: translate(34px, 4px); }
+  75% { transform: translate(12px, 14px); }
+}
+/* Quien pidió menos movimiento ve la misma ilustración, quieta. */
+@media (prefers-reduced-motion: reduce) {
+  #paisaje * { animation: none !important; }
+}
+
+.bienvenida-caja {
+  position: relative; z-index: 1; max-width: 520px; text-align: center;
+  background: rgba(8, 14, 23, 0.78); backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong); border-top: 3px solid var(--gold);
+  border-radius: var(--radius-lg); padding: 34px 32px; box-shadow: var(--shadow-lg);
+}
+.bienvenida-caja h2 { font: 700 30px/1.15 var(--font-display); margin: 0 0 10px; color: var(--gold); letter-spacing: .5px; text-shadow: 0 4px 18px var(--gold-glow); }
+.bienvenida-caja p { color: var(--text-muted); font-size: 13.5px; line-height: 1.6; margin: 0 0 6px; }
+.bienvenida-acciones { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 20px; }
+.bienvenida-acciones button { padding: 11px 22px; font-size: 13px; border-radius: var(--radius-full); }
+.bienvenida-pie { font-size: 11.5px; color: var(--text-dim); margin-top: 16px; }
 
 #estado {
   position: absolute; left: 14px; bottom: 72px; z-index: 28;
@@ -191,6 +237,17 @@ body.cajon-abierto #riel { right: calc(clamp(320px, 27vw, 400px) + 12px); }
 .ov-fila select { flex: 1; min-width: 160px; }
 .ov-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); line-height: 1.5; }
 .ov-sep { height: 1px; background: var(--border-subtle); }
+/* Sin mundos el selector queda vacío y los botones de exportar/eliminar no tienen
+   sobre qué actuar: se avisa y se deshabilitan en vez de dejar botones muertos. */
+.ov-vacio {
+  font-size: 12.5px; color: var(--text-muted); line-height: 1.5;
+  background: var(--bg-surface); border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm); padding: 12px 14px;
+}
+#ov-mundos.sin-mundos .ov-con-mundos { display: none; }
+#ov-mundos:not(.sin-mundos) .ov-vacio { display: none; }
+.ov-caja button[disabled] { opacity: .4; cursor: not-allowed; }
+.ov-caja button[disabled]:hover { background: #0f1a28; border-color: #1e324a; }
 
 /* -------------------------------------------------- ecosistema */
 .eco-grilla { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 4px; }
@@ -376,12 +433,39 @@ summary .n { color: var(--gold); font-family: var(--font-mono); font-size: 11px;
 #carga h2 { font: 700 32px/1.1 var(--font-display); margin: 0; color: var(--gold); letter-spacing: 0.5px; text-shadow: 0 4px 16px var(--gold-glow); }
 #carga-sub { color: var(--text-muted); font-size: 14px; max-width: 480px; margin: 0; }
 #carga-etapa { font: 600 17px var(--font-mono); color: var(--emerald); min-height: 24px; }
-.carga-barra { width: min(480px, 88vw); height: 8px; border-radius: 4px; background: #0c1622; border: 1px solid var(--border-subtle); overflow: hidden; }
+.carga-barra { width: min(480px, 88vw); height: 8px; border-radius: 4px; background: #0c1622; border: 1px solid var(--border-subtle); overflow: hidden; position: relative; }
 .carga-barra i { display: block; height: 100%; border-radius: 4px; width: 0; background: linear-gradient(90deg, var(--emerald), var(--azure)); transition: width .4s cubic-bezier(0.16, 1, 0.3, 1); box-shadow: 0 0 10px rgba(78, 203, 165, 0.4); }
-#carga-pct { font-family: var(--font-mono); color: var(--text-muted); font-size: 13px; }
+/* Cuando el servidor no informa una fracción (poblar el mundo no reporta avance),
+   la barra pasa a indeterminada en vez de inventar un porcentaje o quedarse quieta
+   pareciendo colgada. */
+.carga-barra.indeterminada i { width: 35% !important; animation: carga-vaiven 1.5s ease-in-out infinite; }
+@keyframes carga-vaiven { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
+#carga-pct { font-family: var(--font-mono); color: var(--text-muted); font-size: 13px; min-height: 18px; }
 #carga-tip { color: var(--text-dim); font-size: 12.5px; max-width: 460px; min-height: 36px; }
-#carga-error { color: var(--crimson); font-size: 13.5px; max-width: 460px; }
+#carga-error { color: var(--crimson); font-size: 13.5px; max-width: 480px; line-height: 1.5; }
 #carga-error:empty { display: none; }
+
+/* La semilla germinando: lo único que se dibuja mientras el mundo se arma. */
+#carga-escena { width: 132px; height: 132px; }
+#carga-escena .brote { transform-origin: 50% 100%; animation: brote-crece 3.4s ease-in-out infinite alternate; }
+#carga-escena .hoja-i { transform-origin: 50% 85%; animation: hoja-mece 2.8s ease-in-out infinite alternate; }
+#carga-escena .hoja-d { transform-origin: 50% 85%; animation: hoja-mece 3.3s ease-in-out infinite alternate-reverse; }
+#carga-escena .anillo { transform-origin: center; animation: anillo-late 2.6s ease-out infinite; }
+@keyframes brote-crece { from { transform: scaleY(.82); } to { transform: scaleY(1.06); } }
+@keyframes hoja-mece { from { transform: rotate(-7deg); } to { transform: rotate(7deg); } }
+@keyframes anillo-late { 0% { opacity: .55; transform: scale(.72); } 100% { opacity: 0; transform: scale(1.25); } }
+
+/* Terminó mal: se para la animación y manda el error, no un brote feliz. */
+#carga.con-error #carga-escena { opacity: .25; filter: grayscale(1); }
+#carga.con-error #carga-escena * { animation: none; }
+#carga.con-error .carga-barra { display: none; }
+#carga.con-error #carga-etapa { color: var(--crimson); }
+#carga-reintentar { display: none; }
+#carga.con-error #carga-reintentar { display: inline-flex; }
+
+@media (prefers-reduced-motion: reduce) {
+  #carga-escena *, .carga-barra.indeterminada i { animation: none !important; }
+}
 
 /* -------------------------------------------------- móvil: hojas inferiores */
 @media (max-width: 860px) {

@@ -159,6 +159,7 @@
       if (o) Object.assign(o.d, { salud, sed, energia, hambre, temp, frio });
     }
     if (Date.now() - V.fichaT > 2000) { V.fichaT = Date.now(); listaHabitantes(); }
+    pintarVitales();                      // las barras de la ficha siguen al cuerpo, no a la última consulta
     // El ecosistema se arma del mismo estado: clima, población y actividad agregada.
     if (window.Shell) window.Shell.pintarEcosistema(V.estado);
     if (window.RenderIntegracion) RenderIntegracion.despachar(window.App, "alEstado", V.estado);   // puente E1 opt-in
@@ -202,6 +203,19 @@
     // Se guarda entero: la ficha lo necesita para explicar por qué un panel está vacío.
     V.cerebro = Object.assign({}, c, { nombre: c.nombre || V.cerebroNombre });
     V.pensando = c.llm_activo ? c.pensando : 0;
+    // Cerebro remoto: el panel tiene que contar el estado REAL de la conexión, no hablar
+    // de un modelo de lenguaje que este mundo no usa.
+    if (/remot/i.test(String(V.cerebroNombre || ""))) {
+      const vivo = (c.decisiones || 0) > 0 && !(c.propuestas_pendientes == null);
+      const err = c.errores_transporte || 0;
+      $("cerebro-estado").textContent =
+        "Cognición en Cognitive Engine · " + (c.decisiones || 0) + " decisiones recibidas" +
+        (c.propuestas_pendientes ? " · " + c.propuestas_pendientes + " en cola" : "") +
+        (c.rechazos_obsoletos ? " · " + c.rechazos_obsoletos + " descartadas por llegar tarde" : "") +
+        (err ? " · ⚠ " + err + " errores de conexión" : " · sin errores de conexión") +
+        ((c.decisiones || 0) === 0 ? " · todavía no llegó ninguna decisión: revisá que el servicio esté levantado." : "");
+      return;
+    }
     $("cerebro-estado").textContent = !c.llm_activo ? "Modelo de lenguaje apagado: caminan con reglas simples."
       : !c.llm_disponible ? "⚠ No se pudo usar el modelo (" + (c.ultimo_error || "sin respuesta") + "). Siguen con reglas simples y reintenta solo."
       : "Modelo " + c.modelo + " · pensando: " + c.pensando + (c.tope != null ? " · tope " + Math.round(c.tope) + "×" : "") + (c.latencia_s != null ? " · última respuesta " + c.latencia_s + " s" : "") + " · decisiones: " + c.decisiones_llm + " (rechazadas: " + c.rechazos_llm + ")" + significado(c.semantica);
@@ -275,6 +289,24 @@
     });
     for (const k of Object.keys(cont._ids)) if (!ids.has(+k)) { cont._ids[k].remove(); delete cont._ids[k]; }
   }
+  // Las barras de la ficha se pintaban UNA vez, cuando se pedía `/habitantes/{id}`, así
+  // que se quedaban congeladas en el valor del momento de hacer clic mientras el cuerpo
+  // seguía cambiando. El estado en vivo ya llega por WebSocket: se pintan con eso.
+  function pintarVitales() {
+    if (V.sel == null) return;
+    const cab = $("ficha-cab");
+    if (!cab || !cab.classList.contains("visible")) return;
+    const hb = V.habs[V.sel];
+    if (!hb || !hb.d.vivo) return;
+    const set = (id, v) => { const el = $(id); if (el) el.style.width = Math.max(0, Math.min(100, v)) + "%"; };
+    set("fc-b-salud", hb.d.salud ?? 0);
+    set("fc-b-agua", 100 - (hb.d.sed ?? 0));
+    set("fc-b-energia", hb.d.energia ?? 0);
+    set("fc-b-comida", hb.d.hambre == null ? 100 : 100 - hb.d.hambre);
+    const acc = $("fc-acc");
+    if (acc) acc.textContent = accionTxt(hb.d) + (hb.d.temp != null ? " · " + Math.round(hb.d.temp) + " °C" + (hb.d.frio > 0.3 ? " · pasando frío" : "") : "");
+  }
+
   function nombreDe(id) { const h = V.habs[id]; return h ? h.d.nombre : "#" + id; }
   function accionTxt(h) {
     if (h.en_fuego) return "¡se quema!";
@@ -414,7 +446,9 @@
         grupo("Historia") +
         seccion("f-mem", "Recuerdos", mem.length, li(mem, (m) => "<li>" + hora(m.t_min) + esc(m.contenido) + (m.veces > 1 ? " <span class='suave'>(×" + m.veces + ")</span>" : "") + "</li>", "Todavía ninguno."), false) +
         seccion("f-evs", "Últimos sucesos", evs.length, li(evs, (e) => "<li>" + hora(e.t_min) + esc(e.texto) + "</li>", "Nada aún."), false) +
-        seccion("f-lug", "Lugares que recuerda", null, lug || "<p class='nota'>Ninguno todavía.</p>", false));
+        seccion("f-lug", "Lugares que recuerda", null, lug || "<p class='nota'>Ninguno todavía.</p>", false) +
+        "<div id='f-cognicion'></div>");
+      refrescarCognicion(nombre, id, seq);
 
       const bCurar = $("fc-btn-curar");
       if (bCurar) bCurar.onclick = () => enviar({ cmd: "curar", id: id });
@@ -428,6 +462,42 @@
     } catch (e) { /* sin red: se reintenta en el próximo ciclo */ }
   }
   // setInterval(refrescarFicha, 5000);  // Solo se consulta cuando el usuario hace clic o interactua
+
+  // ---- cognición remota: lo que el cerebro recuerda vive en Cognitive Engine, no en
+  // la base de este mundo. Se pide aparte para que la ficha aparezca sin esperar la red,
+  // y si no se puede preguntar se dice, no se muestra una lista vacía.
+  async function refrescarCognicion(nombre, id, seq) {
+    const caja = () => $("f-cognicion");
+    if (!caja()) return;
+    let c;
+    try {
+      const r = await fetch("/api/mundos/" + nombre + "/habitantes/" + id + "/cognicion");
+      if (!r.ok) return;
+      c = await r.json();
+    } catch (e) { return; }
+    if (seq !== V.fichaSeq || nombre !== V.nombre || id !== V.sel || !caja()) return;
+    if (!c.remoto) { caja().innerHTML = ""; return; }   // mundo con cerebro local: nada que traer
+    if (!c.disponible) {
+      caja().innerHTML = grupoHtml("Mente de este mundo") +
+        "<ul class='lista'><li class='vacia porque'>" + esc(c.motivo || "No se pudo consultar Cognitive Engine.") +
+        " Lo que recuerda sigue existiendo del otro lado; no se pudo preguntar ahora.</li></ul>";
+      return;
+    }
+    const filas = (d, campo) => (d && Array.isArray(d.items) ? d.items : Array.isArray(d) ? d : []);
+    const epi = filas(c.episodic), sem = filas(c.semantic), esp = filas(c.spatial), hab = filas(c.skills);
+    const texto = (o) => esc(o.content || o.summary || o.description || o.text || o.name || JSON.stringify(o).slice(0, 160));
+    const lista = (arr, vacio) => "<ul class='lista'>" +
+      (arr.map((o) => "<li>" + texto(o) + "</li>").join("") || "<li class='vacia'>" + vacio + "</li>") + "</ul>";
+    const meta = c.goal && (c.goal.goal_id || c.goal.id) ? c.goal : null;
+    caja().innerHTML = grupoHtml("Mente de este mundo") +
+      (meta ? "<div class='ficha-datos'><div>Lo que persigue ahora: <b>" +
+        esc(String(meta.goal_id || meta.id).replace("satisfy_", "")) + "</b></div></div>" : "") +
+      seccion("f-ce-epi", "Lo que le pasó", epi.length, lista(epi, "Todavía nada."), true) +
+      seccion("f-ce-sem", "Lo que sacó en limpio", sem.length, lista(sem, "Todavía nada."), false) +
+      seccion("f-ce-esp", "Lugares que tiene mapeados", esp.length, lista(esp, "Ninguno todavía."), false) +
+      seccion("f-ce-hab", "Lo que le sale mejor", hab.length, lista(hab, "Todavía nada."), false);
+  }
+  const grupoHtml = (t) => "<div class='grupo-ficha'>" + t + "</div>";
 
   // recetas (existentes e inventadas) y animales: se leen de la base cada tanto
   const NOM_PROP = {};  // se muestran tal cual vienen (flota, corta, enciende, teje, construye...)

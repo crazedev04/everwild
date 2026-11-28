@@ -164,6 +164,7 @@ const NO_EN_HTML = {
   "fc-btn-curar": "lo crea la ficha al pintarse (sólo existe si la persona está viva)",
   "fc-btn-romper": "lo crea la ficha al pintarse",
   "btn-fuego": "botón viejo del dock; el acceso vigente es btn-dock-fuego y el código lo busca con guarda",
+  "f-cognicion": "contenedor que la ficha crea al pintarse, para la cognición que vive en CE",
 };
 
 for (const archivo of ["mapa.js", "vivo.js", "shell.js", "render/escena.js"]) {
@@ -204,4 +205,88 @@ test("ya no queda CSS embebido en index.html", () => {
   assert.ok(!/<style[\s>]/.test(HTML), "el <style> embebido tenía que salir a shell.css");
   assert.match(HTML, /href="\/ui\/shell\.css"/);
   assert.match(HTML, /src="\/ui\/shell\.js"/);
+});
+
+// --------------------------------------------------------------- entrada y creación
+// Defectos reales: el menú de mundos quedaba con botones muertos cuando no había
+// ninguno, el modal preguntaba por cosas que el mundo nuevo ya no usa, y la pantalla
+// de carga mostraba un porcentaje aunque el servidor no estuviera informando avance.
+const MAPA = fs.readFileSync(path.join(UI, "mapa.js"), "utf8");
+const VIVO = fs.readFileSync(path.join(UI, "vivo.js"), "utf8");
+
+test("la bienvenida tiene paisaje propio y una salida clara", () => {
+  for (const id of ["vacio", "paisaje", "btn-bienvenida-crear", "btn-bienvenida-mundos"]) {
+    assert.ok(declarados.has(id), "falta " + id);
+  }
+  // El paisaje se dibuja acá, sin archivos ni librerías (igual que los sprites).
+  assert.match(HTML, /<svg id="paisaje"/);
+  assert.ok(!/<img /.test(HTML), "no se agregan imágenes externas");
+});
+
+test("el paisaje y la carga respetan prefers-reduced-motion", () => {
+  const css = fs.readFileSync(path.join(UI, "shell.css"), "utf8");
+  const bloques = css.match(/@media \(prefers-reduced-motion: reduce\)[^}]*\{[^@]*?\}\s*\}/g) || [];
+  assert.ok(bloques.length >= 2, "cada escena animada debe poder quedarse quieta");
+});
+
+test("el menú de mundos no deja botones muertos con la lista vacía", () => {
+  // Sin mundos no hay qué exportar ni qué borrar: se deshabilitan y se avisa.
+  assert.match(MAPA, /btn-exportar", "btn-borrar"\]/);
+  assert.match(MAPA, /b\.disabled = vacia/);
+  assert.match(MAPA, /classList\.toggle\("sin-mundos", vacia\)/);
+  assert.match(HTML, /class="ov-vacio"/);
+});
+
+test("crear un mundo se puede desde la bienvenida y desde el menú", () => {
+  assert.match(MAPA, /\$\("btn-nuevo"\)\.addEventListener\("click", abrirNuevo\)/);
+  assert.match(MAPA, /btn-bienvenida-crear/);
+});
+
+test("el modal de creación ya no pregunta por Cognitive Engine ni por el modelo", () => {
+  for (const id of ["in-conectar-cca", "in-modelo-nuevo", "lista-modelos"]) {
+    assert.ok(!declarados.has(id), id + " tenía que salir del modal");
+    assert.ok(!MAPA.includes(id), "mapa.js sigue usando " + id);
+  }
+  // La conexión pasa a ser automática y explícita en el pedido.
+  assert.match(MAPA, /conectar_cca: true/);
+  // Lo que sí se conserva porque sigue configurando algo real.
+  for (const id of ["in-nombre-nuevo", "in-semilla", "in-tam", "in-poblacion"]) {
+    assert.ok(declarados.has(id), "se perdió " + id);
+  }
+  // El campo de modelo sigue en Ajustes: ahí sí lo lee el cerebro híbrido.
+  assert.ok(declarados.has("in-modelo"));
+});
+
+test("la pantalla de carga muestra fases reales y no inventa porcentajes", () => {
+  assert.match(MAPA, /const FASES = \{/);
+  for (const fase of ["preparando", "generando", "poblando", "listo", "error"]) {
+    assert.ok(MAPA.includes(fase + ":"), "falta la fase " + fase);
+  }
+  // Sólo se muestra número cuando el generador informa avance de verdad.
+  assert.match(MAPA, /t\.fase === "generando" && typeof t\.frac === "number"/);
+  assert.match(MAPA, /classList\.toggle\("indeterminada"/);
+  // El error no se autocierra: queda el motivo y un botón para volver.
+  assert.ok(declarados.has("carga-reintentar"));
+  assert.match(MAPA, /classList\.add\("con-error"\)/);
+  assert.ok(!/setTimeout\(\(\) => pantallaCarga\(false\), 6000\)/.test(MAPA),
+    "el error ya no se cierra solo a los 6 segundos");
+});
+
+// --------------------------------------------------------------- ficha
+test("las barras de vitales siguen el estado en vivo, no la última consulta", () => {
+  assert.match(VIVO, /function pintarVitales\(\)/);
+  // Se repintan en cada mensaje de estado del WebSocket.
+  assert.match(VIVO, /pintarVitales\(\);\s*\/\//);
+});
+
+test("la cognición remota se pide aparte y distingue vacío de incontactable", () => {
+  assert.match(VIVO, /habitantes\/" \+ id \+ "\/cognicion"/);
+  assert.match(VIVO, /if \(!c\.remoto\)/, "un mundo con cerebro local no muestra esa sección");
+  assert.match(VIVO, /if \(!c\.disponible\)/, "no se puede confundir 'no recuerda' con 'no se pudo preguntar'");
+});
+
+test("el panel de cerebro informa la conexión real cuando la cognición es remota", () => {
+  assert.match(VIVO, /Cognición en Cognitive Engine/);
+  assert.ok(!/Modelo de lenguaje apagado[\s\S]{0,80}remot/i.test(VIVO),
+    "con cerebro remoto no se le puede echar la culpa a un modelo local");
 });

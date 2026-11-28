@@ -1610,6 +1610,8 @@ class CerebroCognitivo(Cerebro):
             "sed": "Tengo sed",
             "hambre": "Tengo hambre",
             "energia": "Estoy cansado",
+            "energy": "Estoy cansado",
+            "rest": "Necesito descansar",
             "salud": "No me siento bien",
             "calor": "Tengo frío",
             "compania": "Tengo ganas de ver a alguien",
@@ -1618,9 +1620,17 @@ class CerebroCognitivo(Cerebro):
             "explore_environment": "Tengo ganas de ver qué hay por ahí",
             "idle": "Por ahora no me falta nada",
         }
+        # El vocabulario abstracto del cerebro remoto (drink/eat/rest/...) se cuenta en
+        # castellano: la ficha la lee una persona, no un planificador.
+        por_accion = {
+            "drink": "voy a beber", "eat": "voy a comer", "rest": "me voy a acostar",
+            "explore": "salgo a dar una vuelta", "gather": "junto algo", "move_to": "me acerco",
+            "wait": "espero un rato", "esperar": "espero un rato",
+        }
         arranque = por_necesidad.get(objetivo, "Me puse a pensar")
+        accion = por_accion.get(propuesta.action_type, propuesta.action_type)
         cola = f" (voy por {destino})" if destino else ""
-        return f"{arranque}: {propuesta.action_type}{cola}."
+        return f"{arranque}: {accion}{cola}."
 
     # ------------------------------------------------------------------ panel
 

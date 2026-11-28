@@ -50,8 +50,11 @@ class NuevoMundo(BaseModel):
     tam_celda_m: int = mundo_io.TAM_CELDA_POR_DEFECTO
     modelo: Optional[str] = None
     poblacion: int = 4
-    # Conectar con Cognitive Engine (CCA). Default False: conserva los cerebros actuales.
-    conectar_cca: bool = False
+    # Conectar con Cognitive Engine (CCA). Los mundos nuevos nacen conectados: la
+    # cognición remota es el camino vigente y el visor ya no pregunta por esto (antes
+    # era un checkbox en el modal de creación). Sigue siendo un campo del contrato para
+    # que un cliente viejo o una prueba puedan pedir explícitamente lo contrario.
+    conectar_cca: bool = True
 
 
 def _etiqueta_emocion(emo: dict) -> str:
@@ -169,10 +172,17 @@ def crear_app(dir_datos: Path) -> FastAPI:
         return out
 
     def _generar_en_hilo(trabajo: dict, datos: NuevoMundo, semilla: int) -> None:
-        """Genera el mundo fuera del hilo del servidor y va anotando en qué etapa va."""
+        """Genera el mundo fuera del hilo del servidor y va anotando en qué etapa va.
+
+        `fase` es para la pantalla de carga: `generando` mientras el generador reporta
+        progreso real, `poblando` mientras se crean los habitantes (ahí el generador ya
+        no informa nada y la barra se quedaba clavada en 100% pareciendo colgada),
+        `listo` o `error` al terminar. `frac` NUNCA se inventa: sale del generador.
+        """
         try:
             def avisar(frac, texto):
                 trabajo["frac"], trabajo["texto"] = float(frac), str(texto)
+            trabajo["fase"] = "generando"
             ruta = mundo_io.crear_mundo(dir_mundos, semilla, datos.ancho, datos.alto, datos.tam_celda_m,
                                         nombre=datos.nombre, progreso=avisar,
                                         cerebro_remoto=bool(datos.conectar_cca))
@@ -190,14 +200,15 @@ def crear_app(dir_datos: Path) -> FastAPI:
             except (TypeError, ValueError):
                 n = 4
             from ..persistencia import db as _db
+            trabajo.update(fase="poblando", texto="Trayendo a los primeros habitantes")
             con = _db.abrir(ruta)
             try:
                 sim_io.crear_habitantes_iniciales(con, n=n, semilla=semilla)
             finally:
                 con.close()
-            trabajo.update(frac=1.0, texto="Listo", nombre=ruta.stem, hecho=True)
+            trabajo.update(frac=1.0, texto="Listo", nombre=ruta.stem, hecho=True, fase="listo")
         except Exception as e:                       # el visor tiene que poder mostrar el error, no quedarse colgado
-            trabajo.update(hecho=True, error=str(e) or e.__class__.__name__)
+            trabajo.update(hecho=True, fase="error", error=str(e) or e.__class__.__name__)
 
     @app.post("/api/mundos")
     def api_crear(datos: NuevoMundo):
@@ -212,7 +223,7 @@ def crear_app(dir_datos: Path) -> FastAPI:
         import threading
         tid = "g%d" % random.randrange(1, 2 ** 31)
         trabajo = {"frac": 0.0, "texto": "Preparando", "hecho": False, "nombre": None, "error": None,
-                   "semilla": semilla, "celdas": datos.ancho * datos.alto}
+                   "fase": "preparando", "semilla": semilla, "celdas": datos.ancho * datos.alto}
         generaciones[tid] = trabajo
         for viejo in [k for k, v in generaciones.items() if v.get("hecho") and k != tid][:-4]:
             generaciones.pop(viejo, None)            # no se acumulan trabajos terminados
@@ -576,6 +587,44 @@ def crear_app(dir_datos: Path) -> FastAPI:
             "chunks_activos": len(chunks),
             "habitantes_vivos": sum(1 for h in sim.habitantes.values() if h.vivo),
             "t_min": round(sim.t, 1),
+        }
+
+    @app.get("/api/mundos/{nombre}/habitantes/{hid}/cognicion")
+    def api_cognicion(nombre: str, hid: int):
+        """Lo que el cerebro remoto recuerda y persigue, leído de Cognitive Engine.
+
+        Mundo Vivo guarda el CUERPO; la cognición vive del otro lado y su base es otra
+        (ver `docs/CCA_REMOTO.md`). Este endpoint no copia ni duplica ese estado: lo
+        consulta por las rutas de lectura que el servicio ya publica y lo pasa tal cual.
+
+        `disponible` dice si se pudo hablar con CE. Falso NO significa "no recuerda
+        nada": significa que no se pudo preguntar, y la ficha tiene que decirlo así.
+        """
+        ej = gestor.ejecutores.get(nombre)
+        if ej is None:
+            return {"disponible": False, "motivo": "El mundo no está abierto.", "remoto": False}
+        cerebro = getattr(ej, "cerebro", None)
+        adaptador = getattr(cerebro, "_adapter", None)
+        if adaptador is None or not hasattr(adaptador, "cognicion"):
+            return {"disponible": False, "remoto": False,
+                    "motivo": "Este mundo no delega la cognición: no hay nada que consultar afuera."}
+        h = ej.sim.habitantes.get(hid)
+        if h is None:
+            raise HTTPException(404, "No existe ese habitante en el mundo abierto.")
+        brain_id = cerebro._brain_id(ej.sim, h)
+        secciones: dict[str, Any] = {}
+        fallos = 0
+        for seccion in ("episodic", "semantic", "spatial", "skills", "goal"):
+            dato = adaptador.cognicion(brain_id, seccion)
+            if dato is None:
+                fallos += 1
+            secciones[seccion] = dato
+        return {
+            "disponible": fallos < 5,
+            "remoto": True,
+            "brain_id": brain_id,
+            "motivo": None if fallos < 5 else "No se pudo consultar Cognitive Engine.",
+            **secciones,
         }
 
     @app.post("/api/mundos/{nombre}/habitantes")

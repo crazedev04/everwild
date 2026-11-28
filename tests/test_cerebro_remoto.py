@@ -5,6 +5,7 @@ contra `CcaHttpServer` de la distribución Cognitive Engine (rama feat/distribut
 El test de integración se saltea si la distribución no está instalada.
 """
 
+import json
 import time
 
 import pytest
@@ -1360,3 +1361,150 @@ def test_rest_critica_solo_cuando_el_cuerpo_lo_dice():
     h.energia = 5.0          # agotado de verdad: ahí sí corresponde
     sistema.sync_from_host(CerebroCognitivoRemoto._necesidades_del_cuerpo(h))
     assert sistema.needs["rest"].is_critical
+
+
+# ------------------------------------------------- lo que el cerebro pensó, anotado
+# En el mundo `das` quedaron 875 decisiones tomadas con la tabla `decisiones` VACÍA:
+# el override remoto de `registrar_resultado` no llamaba a `_anotar_decision`, que es
+# de donde la ficha saca «lo que pensó». No se inventa nada: se anota la propuesta que
+# CE mandó, con su objetivo y su justificación.
+
+
+def test_propuesta_remota_conserva_confianza_y_justificacion():
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import _PropuestaRemota
+
+    p = _PropuestaRemota({
+        "proposal_id": "p1",
+        "payload": {"action_type": "drink", "goal_id": "satisfy_sed", "tick": 7,
+                    "parameters": {"target": "agua", "need": "sed"},
+                    "confidence": 0.82, "justification": "Necesidad 'sed' en 15/100."},
+    })
+    assert p.action_type == "drink"
+    assert p.goal_id == "satisfy_sed"
+    assert p.confidence == 0.82
+    assert p.justification.startswith("Necesidad")
+
+
+def test_propuesta_sin_justificacion_no_rompe():
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import _PropuestaRemota
+
+    p = _PropuestaRemota({"proposal_id": "p2", "action_type": "wait"})
+    assert p.justification == ""
+    assert p.confidence is None
+
+
+def _mundo_en_disco(tmp_path):
+    """Mundo real chiquito en disco: `decisiones` tiene clave foránea contra `habitantes`."""
+    from mundo_vivo.persistencia import db as _db
+    from mundo_vivo.persistencia import mundo_io, sim_io
+
+    ruta = mundo_io.crear_mundo(tmp_path, 7, 64, 64, tam_celda_m=50)
+    con = _db.abrir(ruta)
+    sim_io.crear_habitantes_iniciales(con, n=2, semilla=7)
+    sim = sim_io.cargar_simulacion(con)
+    return con, sim, next(iter(sim.habitantes.values()))
+
+
+def test_resultado_remoto_anota_la_decision(tmp_path):
+    """Ejecutar una propuesta deja fila en `decisiones`: es lo que lee la ficha."""
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    con, sim, h = _mundo_en_disco(tmp_path)
+    cliente = ClienteFalso()
+    cerebro = CerebroCognitivoRemoto(con, base_url="http://x", token="t")
+    cerebro._adapter._cliente = cliente
+    cerebro._adapter._cliente_admin = cliente
+    try:
+        assert con.execute("SELECT COUNT(*) FROM decisiones").fetchone()[0] == 0
+        cerebro._ultima_propuesta[h.id] = {
+            "proposal_id": "p9",
+            "payload": {"action_type": "drink", "goal_id": "satisfy_sed", "tick": int(sim.t),
+                        "parameters": {"target": "agua"}, "confidence": 0.7,
+                        "justification": "Necesidad 'sed' baja."},
+        }
+        cerebro.registrar_resultado(sim, h, True, "Bebiste agua.")
+        fila = con.execute(
+            "SELECT habitante_id, accion, resultado, ok, modelo, respuesta_modelo "
+            "FROM decisiones ORDER BY id DESC LIMIT 1").fetchone()
+        assert fila is not None, "la decisión tiene que quedar anotada"
+        assert fila["habitante_id"] == h.id
+        assert fila["accion"] == "drink"
+        assert fila["resultado"] == "Bebiste agua."
+        assert fila["ok"] == 1
+        assert fila["modelo"] == "cognitive-engine"
+        datos = json.loads(fila["respuesta_modelo"])
+        assert datos["objetivo"] == "satisfy_sed"
+        assert "sed" in datos["pensamiento"].lower()
+    finally:
+        cerebro.cerrar()
+        con.close()
+
+
+def test_pensamiento_se_cuenta_en_castellano_sin_jerga():
+    """La ficha la lee una persona: nada de `rest`, `GOAP` ni `utilidad`."""
+    from mundo_vivo.agentes.cerebro_cognitivo import CerebroCognitivo
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import _PropuestaRemota
+
+    p = _PropuestaRemota({"payload": {"action_type": "rest", "goal_id": "satisfy_rest",
+                                      "parameters": {}}})
+    texto = CerebroCognitivo._pensamiento_de(p)
+    assert "descansar" in texto.lower()
+    assert "acostar" in texto.lower()
+    for jerga in ("GOAP", "utilidad", "umbral", "plan del motor"):
+        assert jerga.lower() not in texto.lower()
+
+
+# ------------------------------------------------- cognición leída de CE
+def test_cognicion_pide_las_rutas_que_ce_publica():
+    """MV no duplica la memoria de CE: la consulta por su ruta documentada."""
+    pedidos = []
+
+    class ClienteConRutas(ClienteFalso):
+        def _request(self, metodo, ruta, body=None):
+            pedidos.append((metodo, ruta))
+            return {"items": [{"content": "algo"}]}
+
+    cliente = ClienteConRutas()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        ad = cerebro._adapter
+        assert ad.cognicion("w:d0:h1", "episodic")["items"][0]["content"] == "algo"
+        assert ad.cognicion("w:d0:h1", "goal") is not None
+        rutas = [r for _, r in pedidos]
+        assert any("/memory/episodic" in r and "limit=" in r for r in rutas)
+        assert any(r.endswith("/goal") for r in rutas), "goal no lleva paginación"
+        assert all(m == "GET" for m, _ in pedidos), "la cognición es de sólo lectura"
+    finally:
+        cerebro.cerrar()
+
+
+def test_cognicion_seccion_desconocida_no_inventa_ruta():
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        assert cerebro._adapter.cognicion("w:d0:h1", "lo_que_sea") is None
+    finally:
+        cerebro.cerrar()
+
+
+def test_cognicion_devuelve_none_si_ce_no_contesta():
+    """None y no {}: la ficha tiene que poder decir «no se pudo preguntar»."""
+    class ClienteCaido(ClienteFalso):
+        def _request(self, metodo, ruta, body=None):
+            raise CcaError(0, "connection_error")
+
+    cliente = ClienteCaido()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        assert cerebro._adapter.cognicion("w:d0:h1", "episodic") is None
+        assert cerebro._adapter.errores > 0
+    finally:
+        cerebro.cerrar()
+
+
+def test_mundos_nuevos_nacen_conectados_a_ce():
+    """El modal ya no pregunta: el contrato trae la conexión por defecto."""
+    from mundo_vivo.api.servidor import NuevoMundo
+
+    assert NuevoMundo().conectar_cca is True
+    assert NuevoMundo(conectar_cca=False).conectar_cca is False   # sigue siendo elegible

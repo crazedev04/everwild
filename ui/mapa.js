@@ -45,13 +45,24 @@
       o.value = m.nombre; o.textContent = m.nombre + " (semilla " + m.semilla + ")";
       sel.appendChild(o);
     }
-    $("vacio").classList.toggle("visible", lista.length === 0);
-    if (lista.length) {
+    const vacia = lista.length === 0;
+    $("vacio").classList.toggle("visible", vacia);
+    // Sin mundos no hay nada que exportar ni que borrar: el menú lo dice y deshabilita
+    // los botones, en vez de dejarlos ahí sin responder.
+    const ov = $("ov-mundos"); if (ov) ov.classList.toggle("sin-mundos", vacia);
+    for (const id of ["btn-exportar", "btn-borrar"]) {
+      const b = $(id); if (b) b.disabled = vacia;
+    }
+    if (!vacia) {
       const guardado = elegir || localStorage.getItem("mv_mundo");
       sel.value = lista.some((m) => m.nombre === guardado) ? guardado : lista[0].nombre;
       await abrirMundo(sel.value);
     } else {
-      estado.nombre = null; estado.capas = null; dibujar();
+      estado.nombre = null; estado.capas = null;
+      $("meta-txt").textContent = "";
+      if (window.Shell) window.Shell.ponerMundo(null);
+      const vivo = window.App.parte("vivo"); if (vivo && vivo.desconectar) vivo.desconectar();
+      dibujar();
     }
   }
 
@@ -310,15 +321,20 @@
   }));
   $("chk-grilla").addEventListener("change", dibujar);
   $("sel-mundo").addEventListener("change", (e) => abrirMundo(e.target.value));
-  $("btn-nuevo").addEventListener("click", async () => {
+  // El modal ya no pregunta por el modelo de lenguaje: los mundos nuevos nacen con la
+  // cognición en Cognitive Engine, que no usa `ajustes.modelo` (eso lo lee el cerebro
+  // híbrido, `agentes/mente.py`). El campo sigue existiendo en Ajustes, que es donde
+  // sirve para los mundos que sí usan ese cerebro.
+  function abrirNuevo() {
+    if (window.Shell) window.Shell.cerrarMundos();
     $("nuevo-panel").classList.add("visible");
-    try {
-      const m = await json("/api/modelos");
-      $("lista-modelos").innerHTML = m.modelos.map((x) => "<option value='" + x + "'>").join("");
-      if (!$("in-modelo-nuevo").value) { try { $("in-modelo-nuevo").value = localStorage.getItem("mv_modelo") || m.predeterminado; } catch (e) { $("in-modelo-nuevo").value = m.predeterminado; } }
-      if (!m.ok) $("in-modelo-nuevo").title = "No pude consultar Ollama: " + m.error;
-    } catch (e) {}
-  });
+    const nom = $("in-nombre-nuevo"); if (nom) nom.focus();
+  }
+  $("btn-nuevo").addEventListener("click", abrirNuevo);
+  const bBienvCrear = $("btn-bienvenida-crear");
+  if (bBienvCrear) bBienvCrear.addEventListener("click", abrirNuevo);
+  const bBienvMundos = $("btn-bienvenida-mundos");
+  if (bBienvMundos) bBienvMundos.addEventListener("click", () => { if (window.Shell) window.Shell.abrirMundos(); });
 
   const bCancNuevo = $("btn-cancelar-nuevo");
   if (bCancNuevo) bCancNuevo.addEventListener("click", () => $("nuevo-panel").classList.remove("visible"));
@@ -337,9 +353,30 @@
   ];
 
   function pantallaCarga(mostrar) {
-    $("carga").classList.toggle("visible", !!mostrar);
-    if (!mostrar) { $("carga-error").textContent = ""; $("carga-barra").style.width = "0"; }
+    const caja = $("carga");
+    caja.classList.toggle("visible", !!mostrar);
+    if (!mostrar) {
+      caja.classList.remove("con-error");
+      $("carga-error").textContent = "";
+      $("carga-etapa").textContent = "";
+      $("carga-pct").textContent = "";
+      $("carga-barra").style.width = "0";
+      document.querySelector(".carga-barra").classList.remove("indeterminada");
+    }
   }
+  const bCargaVolver = $("carga-reintentar");
+  if (bCargaVolver) bCargaVolver.addEventListener("click", () => pantallaCarga(false));
+
+  // Qué se está haciendo de verdad, por fase del servidor. No hay etapas inventadas:
+  // `fase` y `frac` los pone `_generar_en_hilo`, y mientras pobla el mundo el generador
+  // no informa avance, así que la barra pasa a indeterminada en vez de quedarse clavada.
+  const FASES = {
+    preparando: "Preparando el terreno",
+    generando: null,                      // el texto real lo manda el generador
+    poblando: "Trayendo a los primeros habitantes",
+    listo: "Listo",
+    error: "No se pudo crear el mundo",
+  };
 
   async function seguirGeneracion(tid, km) {
     pantallaCarga(true);
@@ -348,13 +385,31 @@
     let i = Math.floor(Math.random() * TIPS.length);
     $("carga-tip").textContent = TIPS[i % TIPS.length];
     const rot = setInterval(() => { $("carga-tip").textContent = TIPS[++i % TIPS.length]; }, 6000);
+    const riel = document.querySelector(".carga-barra");
     try {
       for (;;) {
         const t = await json("/api/mundos/generando/" + tid);
-        $("carga-etapa").textContent = t.texto || "";
-        $("carga-barra").style.width = Math.round((t.frac || 0) * 100) + "%";
-        $("carga-pct").textContent = Math.round((t.frac || 0) * 100) + "%";
-        if (t.error) { $("carga-error").textContent = "No se pudo crear: " + t.error; return null; }
+        if (t.error) {
+          $("carga").classList.add("con-error");
+          $("carga-etapa").textContent = FASES.error;
+          $("carga-error").textContent = t.error;
+          $("carga-tip").textContent = "Probá de nuevo con otro nombre o un tamaño más chico.";
+          $("carga-pct").textContent = "";
+          return null;
+        }
+        $("carga-etapa").textContent = FASES[t.fase] || t.texto || "";
+        // `frac` real sólo durante la generación; en el resto no se muestra número.
+        const conFrac = t.fase === "generando" && typeof t.frac === "number";
+        riel.classList.toggle("indeterminada", !conFrac && !t.hecho);
+        if (conFrac) {
+          $("carga-barra").style.width = Math.round(t.frac * 100) + "%";
+          $("carga-pct").textContent = Math.round(t.frac * 100) + "%";
+        } else if (t.hecho) {
+          $("carga-barra").style.width = "100%";
+          $("carga-pct").textContent = "";
+        } else {
+          $("carga-pct").textContent = "";
+        }
         if (t.hecho) return t.nombre;
         await new Promise((r) => setTimeout(r, 600));
       }
@@ -372,18 +427,20 @@
     // generar 2048×2048 lleva ~90 s: sin este aviso parece que se colgó
     $("estado").textContent = "Generando un mundo de " + km + " km… puede tardar un par de minutos, no lo cierres.";
     try {
+      // `conectar_cca` ya no se pregunta: los mundos nuevos nacen con la cognición en
+      // Cognitive Engine. El servidor lo toma por defecto; va explícito para que el
+      // contrato quede a la vista desde el cliente.
       const r = await json("/api/mundos", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ nombre: nom || null, semilla: semilla ? parseInt(semilla, 10) : null, ancho: tam, alto: tam,
-                               tam_celda_m: TAM_CELDA, modelo: $("in-modelo-nuevo").value.trim() || null,
+                               tam_celda_m: TAM_CELDA,
                                poblacion: parseInt($("in-poblacion").value, 10) || 4,
-                               conectar_cca: !!($("in-conectar-cca") && $("in-conectar-cca").checked) }) });
-      try { localStorage.setItem("mv_modelo", $("in-modelo-nuevo").value.trim()); } catch (e) {}
+                               conectar_cca: true }) });
       $("nuevo-panel").classList.remove("visible"); $("in-semilla").value = "";
       if ($("in-nombre-nuevo")) $("in-nombre-nuevo").value = "";
       $("estado").textContent = "";
       const nombre = await seguirGeneracion(r.trabajo, km);
       if (nombre) { pantallaCarga(false); await cargarListaMundos(nombre); }
-      else { setTimeout(() => pantallaCarga(false), 6000); }   // dejar leer el error
+      // Con error la pantalla queda con el motivo y el botón «Volver»: no se cierra sola.
     } catch (e) { pantallaCarga(false); $("estado").textContent = "Error: " + e.message; }
     $("btn-crear").disabled = false;
   });

@@ -181,3 +181,35 @@ rechaza sin recuperación ficticia) con motor real y con CE real.
   SQLiteBrainRepository, scheduler, componentes). El modo remoto no los usa.
 - Para activar el modo remoto de forma segura falta: servicio CCA corriendo con los
   cerebros ya migrados, y `CCA_URL`/`CCA_TOKEN` configurados.
+### Lectura de la cognición (CE → MV → visor)
+
+La cognición vive del otro lado y su base es otra: `cognitive_engine.db` no es la base
+del mundo. Para que la ficha del habitante pueda mostrar lo que el cerebro recuerda sin
+duplicar ese estado, Mundo Vivo expone
+`GET /api/mundos/{mundo}/habitantes/{id}/cognicion`, que consulta las rutas de **lectura
+que el servicio CE ya publica** y devuelve lo que contestan, tal cual:
+
+| sección | ruta de CE |
+|---|---|
+| `episodic` | `GET /brains/{bid}/memory/episodic?limit=N` |
+| `semantic` | `GET /brains/{bid}/memory/semantic?limit=N` |
+| `spatial`  | `GET /brains/{bid}/memory/spatial?limit=N` |
+| `skills`   | `GET /brains/{bid}/skills?limit=N` |
+| `goal`     | `GET /brains/{bid}/goal` |
+
+No hace falta ningún cambio en CE para esto: las rutas ya existían (lo único que falta
+del lado de CE es un método en `CcaClient` que las envuelva; mientras tanto el adaptador
+reutiliza el mismo transporte del cliente, con su token y su timeout).
+
+`disponible: false` significa **no se pudo preguntar**, no "no recuerda nada", y la ficha
+lo dice con esas palabras. Las secciones que fallan vuelven `null`, nunca `[]`: una lista
+vacía diría que el habitante no tiene recuerdos, que es otra cosa.
+
+### Decisiones anotadas en modo remoto
+
+`registrar_resultado` del cerebro remoto llama a `_anotar_decision` igual que el
+embebido. Antes no lo hacía y la tabla `decisiones` quedaba vacía: en el mundo `das`
+hubo 875 decisiones tomadas y cero filas, que es de donde la ficha saca «lo que pensó».
+Se anota la propuesta que CE mandó (acción, objetivo, parámetros y confianza), no una
+reconstrucción. `_PropuestaRemota` conserva además `justification`, el razonamiento que
+CE adjunta y que hasta ahora se descartaba.
