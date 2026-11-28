@@ -432,8 +432,18 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
              "cost": 1.0, "needs": ["rest", "energy"], "excludes": []},
             {"name": "warm", "preconditions": {RV: True}, "effects": {NS: True},
              "cost": 0.5, "needs": ["calor"], "excludes": []},
+            # `gather` es la acción genérica de "ir a buscar algo". Su traducción física
+            # real (`_traducir_abstracta`) sólo sabe conseguir AGUA (sed) o COMIDA
+            # (hambre): no fabrica, no socializa, no cría. Por eso declara `needs` de
+            # sed/hambre y NO queda como universal (needs vacío = "sirve para cualquier
+            # necesidad" en CE, `Capability.applies_to`). Con needs vacío y efecto
+            # `need_satisfied`, CE la ofrecía para CUALQUIER `satisfy_*` (compañía,
+            # familia, herramientas) y el traductor la caía a `comer`: p. ej.
+            # `satisfy_compania → gather(persona_1) → comer`. Acotada a su semántica real,
+            # una necesidad sin capacidad honesta (compañía/familia/herramientas) ya no
+            # genera un plan accionable: CE espera y replanifica en vez de "comer".
             {"name": "gather", "preconditions": {RV: True}, "effects": {NS: True},
-             "cost": 2.0, "needs": [], "excludes": []},
+             "cost": 2.0, "needs": ["sed", "hambre"], "excludes": []},
             {"name": "move_to", "preconditions": {RK: True}, "effects": {RV: True},
              "cost": 2.0, "needs": [], "excludes": []},
             {"name": "explore", "preconditions": {}, "effects": {RK: True, "novelty": True},
@@ -475,9 +485,15 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
             return {"tipo": "ir", "destino": destino, "luego": luego,
                     "motivo": goal_id or "desplazar"}
         if tipo == "gather":
+            # `gather` sólo concreta lo que su acción real sabe hacer: conseguir agua
+            # (sed) o comida (hambre). Cualquier otra necesidad (compañía, familia,
+            # herramientas, curiosidad) NO tiene traducción física honesta: devolver
+            # None hace que CE replanifique/espere en vez de caer a `comer` por defecto.
             if need == SED:
                 return self._traducir_beber(sim, h)
-            return self._traducir_comer(sim, h)
+            if need == "hambre":
+                return self._traducir_comer(sim, h)
+            return None
         if tipo == "drink":
             return self._traducir_beber(sim, h)
         if tipo == "eat":

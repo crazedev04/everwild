@@ -1982,3 +1982,178 @@ def test_catalogo_remoto_por_defecto_es_el_abstracto_de_produccion():
     nombres = {c["name"] for c in caps}
     assert nombres == {"drink", "eat", "rest", "warm", "gather", "move_to", "explore", "wait"}
     assert "beber" not in nombres, "el catálogo de 30 no debe estar activo por defecto"
+
+
+# =====================================================================
+# gather honesto: sólo sed/hambre, nunca compañía/familia/herramientas
+# =====================================================================
+def _catalogo_ce_abstracto():
+    """Construye el `ActionCatalog` real de CE desde el catálogo abstracto de MV."""
+    from cognitive_engine.decision.capabilities import ActionCatalog, validate_capability_payload
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+
+    cat = ActionCatalog()
+    for dato in CerebroCognitivoRemoto._catalogo_abstracto_legacy():
+        cat.register(validate_capability_payload(dato))
+    return cat
+
+
+def test_gather_en_el_catalogo_solo_declara_sed_y_hambre():
+    """La capacidad `gather` declara needs {sed, hambre} y NO es universal.
+
+    Con `needs` vacío CE la trataba como universal (`Capability.applies_to`) y, al
+    llevar efecto `need_satisfied`, la ofrecía para cualquier `satisfy_*`.
+    """
+    cat = _catalogo_ce_abstracto()
+    gather = cat.capabilities["gather"]
+    assert gather.needs == frozenset({"sed", "hambre"})
+    # No sirve para las secundarias: for_need las excluye.
+    for need in ("compania", "familia", "herramientas", "curiosidad"):
+        assert gather not in cat.for_need(need), f"gather no debe ofrecerse para {need}"
+    # Sí sirve para lo que su acción real satisface.
+    assert gather in cat.for_need("sed")
+    assert gather in cat.for_need("hambre")
+
+
+def test_traducir_gather_sed_es_beber_y_hambre_es_comer():
+    """gather→beber para sed, gather→comer para hambre (su semántica física real)."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        a_sed = cerebro._traducir(sim, h, _PropuestaFalsa("gather", {"need": "sed"}, goal_id="satisfy_sed"))
+        assert a_sed["tipo"] in ("beber", "ir")
+        if a_sed["tipo"] == "ir":
+            assert a_sed.get("luego") == "beber"
+        a_hambre = cerebro._traducir(sim, h, _PropuestaFalsa("gather", {"need": "hambre"}, goal_id="satisfy_hambre"))
+        assert a_hambre["tipo"] in ("comer", "juntar")
+    finally:
+        cerebro.cerrar()
+
+
+def test_gather_para_secundarias_no_cae_a_comer():
+    """Compañía/familia/herramientas/curiosidad NO pueden terminar traducidas a `comer`.
+
+    `_traducir_abstracta` devuelve None (⇒ CE espera y replanifica), nunca un `comer`
+    por defecto. Es el caso comprobado `satisfy_compania → gather → comer`, ahora roto.
+    """
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        for need in ("compania", "familia", "herramientas", "curiosidad"):
+            accion = cerebro._traducir(
+                sim, h, _PropuestaFalsa("gather", {"need": need}, goal_id=f"satisfy_{need}")
+            )
+            assert accion["tipo"] != "comer", f"gather({need}) no debe traducirse a comer: {accion}"
+            assert accion["tipo"] == "esperar", accion
+    finally:
+        cerebro.cerrar()
+
+
+def _necesidad_critica(nombre, valor=10.0):
+    from cognitive_engine.decision.needs import Need, NeedsSystem
+
+    needs = NeedsSystem(
+        needs={nombre: Need(name=nombre, value=valor, decay_rate=0.0, critical_threshold=30.0)}
+    )
+    needs.host_driven.add(nombre)
+    return needs
+
+
+def _memoria_con(hecho_satisface):
+    from cognitive_engine.core.contracts import Observation, PerceivedFact
+    from cognitive_engine.memory.working_memory import WorkingMemory
+
+    memoria = WorkingMemory()
+    memoria.update_observation(
+        Observation(
+            brain_id="b1",
+            tick=1,
+            facts=(
+                PerceivedFact(
+                    subject="recurso",
+                    predicate="contiene",
+                    value=hecho_satisface,
+                    metadata={"satisfies": [hecho_satisface]},
+                ),
+            ),
+        )
+    )
+    return memoria
+
+
+def _propuesta_motor(need, extra_state=None, memoria=None):
+    from cognitive_engine.core.brain import PersonalityTraits
+    from cognitive_engine.decision.engine import GOAPDecisionEngine
+    from cognitive_engine.memory.working_memory import WorkingMemory
+
+    return GOAPDecisionEngine(catalog=_catalogo_ce_abstracto()).select_action(
+        brain_id="b1",
+        tick=1,
+        needs=_necesidad_critica(need),
+        memory=memoria if memoria is not None else WorkingMemory(),
+        personality=PersonalityTraits(),
+        extra_state=extra_state,
+    )
+
+
+def test_motor_satisfy_sed_planifica_drink():
+    """Motor real: sed crítica + recurso de agua visible → `drink` (no gather)."""
+    p = _propuesta_motor("sed", memoria=_memoria_con("sed"))
+    assert p.action_type == "drink"
+    assert p.goal_id == "satisfy_sed"
+
+
+def test_motor_satisfy_hambre_planifica_eat():
+    """Motor real: hambre crítica + recurso de comida visible → `eat`."""
+    p = _propuesta_motor("hambre", memoria=_memoria_con("hambre"))
+    assert p.action_type == "eat"
+    assert p.goal_id == "satisfy_hambre"
+
+
+def test_motor_secundarias_no_generan_plan_accionable():
+    """Motor real: compañía/familia/herramientas quedan sin plan (wait), nunca comer.
+
+    Aunque haya un hecho de persona y la creencia `persona_cerca`, ninguna capacidad
+    honesta sirve esas necesidades: el motor espera y replanifica.
+    """
+    from cognitive_engine.core.contracts import Observation, PerceivedFact
+    from cognitive_engine.memory.working_memory import WorkingMemory
+
+    memoria = WorkingMemory()
+    memoria.update_observation(
+        Observation(
+            brain_id="b1",
+            tick=1,
+            facts=(PerceivedFact(subject="persona_1", predicate="es", value="persona",
+                                 metadata={"entity_type": "agent"}),),
+        )
+    )
+    for need in ("compania", "familia", "herramientas"):
+        p = _propuesta_motor(need, extra_state={"persona_cerca": True}, memoria=memoria)
+        assert p.action_type not in ("gather", "comer"), f"{need} no debe planificar gather/comer: {p}"
+        assert p.action_type == "wait", p
+        assert p.goal_id == f"satisfy_{need}"
+
+
+def test_capacidades_abstractas_restantes_conservan_traduccion_valida():
+    """El resto del catálogo abstracto sigue traduciéndose a acciones físicas válidas."""
+    cliente = ClienteFalso()
+    cerebro = _cerebro_remoto_con_cliente(cliente)
+    try:
+        sim, h = _sim_y_habitante()
+        esperados = {
+            "drink": ("beber", "ir"),
+            "eat": ("comer", "juntar"),
+            "rest": ("dormir",),
+            "explore": ("ir", "esperar"),
+            "move_to": ("ir", "esperar"),
+            "wait": ("esperar",),
+        }
+        for tipo, validos in esperados.items():
+            accion = cerebro._traducir(sim, h, _PropuestaFalsa(tipo, {"position": [20, 20]}))
+            assert accion["tipo"] in validos, f"{tipo} → {accion['tipo']} (esperado {validos})"
+            assert accion["tipo"] != "accion_invalida"
+    finally:
+        cerebro.cerrar()
