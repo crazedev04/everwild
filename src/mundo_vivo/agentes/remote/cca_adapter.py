@@ -96,6 +96,11 @@ class MundoVivoRemoteAdapter:
         # Métrica de contrapresión de cola (observabilidad, no cambia el comportamiento).
         self._cola_llena_descartes: int = 0
         self._ultimo_descarte_cola_llena: Optional[float] = None
+        # Desglose de descartes por tipo de ítem (Opción B: preservar resultados
+        # sobre observaciones ante desbordamiento). `cola_llena_descartes` se
+        # conserva como total por compatibilidad.
+        self._cola_llena_descartes_obs: int = 0
+        self._cola_llena_descartes_res: int = 0
         self._registro_lock = threading.Lock()
         # Estados de propuesta para trazabilidad e idempotencia (E2).
         # Cada proposal_id transita: recibida -> entregada -> ejecutada -> resultado_enviada -> reconciliada.
@@ -499,21 +504,73 @@ class MundoVivoRemoteAdapter:
         # (ACK = recepción; confirmar antes de enviar perdería la propuesta ante un cierre).
         self._encolar(("res", brain_id, seq, resultado, proposal_id))
 
+    def _descartar_observacion_mas_vieja(self) -> bool:
+        """Descarta la observación (`obs`) más vieja de la cola para hacer espacio.
+
+        Se usa para aplicar la política Opción B: al entrar un resultado (`res`)
+        con la cola llena, se descarta primero una observación pendiente para
+        preservar el resultado. Devuelve True si se descartó una observación,
+        False si la cola no contiene ninguna observación (solo resultados).
+        """
+        with self._cola.mutex:
+            for i, it in enumerate(self._cola.queue):
+                if it[0] == "obs":
+                    del self._cola.queue[i]
+                    return True
+        return False
+
     def _encolar(self, item: tuple) -> None:
+        """Encola un ítem para envío por el hilo emisor, sin bloquear el tick.
+
+        Política de desbordamiento (Opción B):
+        - La capacidad de la cola se mantiene limitada (`cola_max`).
+        - Nunca se bloquea el tick: `put_nowait` y descarte selectivo.
+        - Al entrar un `res` con la cola llena: se descarta primero una `obs`
+          pendiente para hacer espacio. Si la cola contiene exclusivamente
+          `res`, el nuevo `res` se rechaza y se registra explícitamente.
+        - Al entrar un `obs` con la cola llena: se descarta una `obs` pendiente
+          si existe; si no (cola solo de `res`), se descarta el `obs` entrante.
+        """
+        tipo = item[0]
         try:
             self._cola.put_nowait(item)
+            return  # éxito sin desbordamiento: no hay que contar nada
         except queue.Full:
-            # La cola está llena (CCA no absorbe): se descarta la observación
-            # más vieja para no bloquear el tick. Es una pérdida acotada y
-            # registrada: se cuenta como contrapresión y se expone en snapshot.
-            self.errores += 1
-            self._cola_llena_descartes += 1
             self._ultimo_descarte_cola_llena = time.time()
-            try:
-                self._cola.get_nowait()
+
+        self.errores += 1
+        self._cola_llena_descartes += 1
+
+        if tipo == "res":
+            # Preservar resultados: intentar hacer espacio descartando una
+            # observación pendiente.
+            if self._descartar_observacion_mas_vieja():
+                self._cola_llena_descartes_obs += 1
                 self._cola.put_nowait(item)
-            except queue.Empty:
-                pass
+            else:
+                # Cola llena exclusivamente de resultados: rechazar
+                # explícitamente el nuevo resultado.
+                self._cola_llena_descartes_res += 1
+                self._ultimo_error = (
+                    "cola_llena_solo_resultados: resultado rechazado por desbordamiento"
+                )
+                return
+        else:
+            # Observación entrante con cola llena: priorizar conservar
+            # resultados. Descartar una `obs` pendiente si existe; si no,
+            # descartar la observación entrante.
+            self._cola_llena_descartes_obs += 1
+            if self._descartar_observacion_mas_vieja():
+                self._cola.put_nowait(item)
+            else:
+                # Cola solo de resultados: no hay obs que desplazar, se
+                # descarta la observación entrante.
+                return
+
+    def _resultados_en_cola(self) -> int:
+        """Cuenta los ítems de tipo `res` actualmente en la cola de emisión."""
+        with self._cola.mutex:
+            return sum(1 for it in self._cola.queue if it[0] == "res")
 
     def _bucle_emisor(self) -> None:
         while not self._stop.is_set():
@@ -887,6 +944,9 @@ class MundoVivoRemoteAdapter:
             "propuestas_pendientes": pendientes,
             "errores_transporte": self.errores,
             "cola_llena_descartes": self._cola_llena_descartes,
+            "cola_llena_descartes_obs": self._cola_llena_descartes_obs,
+            "cola_llena_descartes_res": self._cola_llena_descartes_res,
+            "resultados_en_cola": self._resultados_en_cola(),
             "ultimo_descarte_cola_llena_age_s": (
                 None if self._ultimo_descarte_cola_llena is None
                 else round(now - self._ultimo_descarte_cola_llena, 1)

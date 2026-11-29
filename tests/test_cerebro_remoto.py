@@ -3001,3 +3001,182 @@ def test_estado_incluye_anomalias_integridad():
     assert est["anomalias_integridad"] == 1
     assert "estados_propuesta" in est
     assert est["estados_propuesta"]["entregada"] == 1
+
+
+# ------------------------------------------------------------------ E2: política de desbordamiento de cola (Opción B)
+
+def _cola_items(a: MundoVivoRemoteAdapter) -> list[tuple]:
+    """Devuelve una copia de los ítems en la cola de emisión (tipo, ...)."""
+    return list(a._cola.queue)
+
+
+def test_resultado_desplaza_observacion_pendiente_ante_desbordamiento():
+    """Opción B: un `res` entrante con cola llena descarta primero una `obs`."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente, cola_max=2)
+    try:
+        # Cola llena: obs (seq 1) + res (seq 2).
+        a.enviar_observacion("b1", {"tick": 1})
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        items = _cola_items(a)
+        assert len(items) == 2
+        assert items[0][0] == "obs"
+        assert items[1][0] == "res"
+
+        # Nuevo `res` (seq 3): debe desplazar la `obs` más vieja, no un `res`.
+        a.enviar_resultado("b1", {"proposal_id": "p2", "status": "accepted"}, proposal_id="p2")
+        items = _cola_items(a)
+        assert len(items) == 2
+        # La `obs` se fue; quedan dos `res`.
+        assert all(it[0] == "res" for it in items), f"esperado solo res, obtuve {items}"
+        assert items[0][2] == 2  # seq del primer res
+        assert items[1][2] == 3  # seq del nuevo res
+        # Métricas: se descartó una obs, ningún res.
+        assert a._cola_llena_descartes_obs == 1
+        assert a._cola_llena_descartes_res == 0
+        assert a._cola_llena_descartes == 1
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_resultado_con_cola_llena_solo_resultados_se_rechaza_explicitamente():
+    """Opción B: cola llena solo de `res` => el nuevo `res` se rechaza y se contabiliza."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente, cola_max=2)
+    try:
+        # Cola llena: solo `res`.
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_resultado("b1", {"proposal_id": "p2", "status": "accepted"}, proposal_id="p2")
+        items = _cola_items(a)
+        assert len(items) == 2
+        assert all(it[0] == "res" for it in items)
+
+        # Nuevo `res` (seq 3): no hay `obs` que desplazar => se rechaza.
+        antes_res = a._cola_llena_descartes_res
+        antes_total = a._cola_llena_descartes
+        a.enviar_resultado("b1", {"proposal_id": "p3", "status": "accepted"}, proposal_id="p3")
+        items = _cola_items(a)
+        assert len(items) == 2  # la cola no cambió
+        assert all(it[0] == "res" for it in items)
+        assert a._cola_llena_descartes_res == antes_res + 1
+        assert a._cola_llena_descartes == antes_total + 1
+        assert a._ultimo_error is not None
+        assert "cola_llena_solo_resultados" in a._ultimo_error
+        # El resultado rechazado no fue aceptado por el adaptador (no se encoló).
+        assert len(items) == 2
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_observacion_no_desplaza_resultado_ante_desbordamiento():
+    """Opción B: una `obs` entrante con cola llena no descarta un `res`."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente, cola_max=2)
+    try:
+        # Cola llena: res (seq 1) + obs (seq 2).
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_observacion("b1", {"tick": 1})
+        items = _cola_items(a)
+        assert len(items) == 2
+        assert items[0][0] == "res"
+        assert items[1][0] == "obs"
+
+        # Nueva `obs` (seq 3): debe desplazar la `obs` más vieja, conservando el `res`.
+        a.enviar_observacion("b1", {"tick": 2})
+        items = _cola_items(a)
+        assert len(items) == 2
+        assert items[0][0] == "res"  # el res se conserva
+        assert items[1][0] == "obs"  # la obs nueva
+        assert items[1][2] == 3  # seq de la obs nueva
+        # Métrica: se descartó una obs.
+        assert a._cola_llena_descartes_obs == 1
+        assert a._cola_llena_descartes_res == 0
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_contadores_y_snapshot_reflejan_desbordamiento():
+    """snapshot() expone las métricas de desbordamiento desglosadas por tipo."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente, cola_max=2)
+    try:
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_observacion("b1", {"tick": 1})
+        # Nuevo `res` desplaza la `obs`.
+        a.enviar_resultado("b1", {"proposal_id": "p2", "status": "accepted"}, proposal_id="p2")
+
+        snap = a.snapshot()
+        assert snap["cola_llena_descartes"] == 1
+        assert snap["cola_llena_descartes_obs"] == 1
+        assert snap["cola_llena_descartes_res"] == 0
+        assert snap["resultados_en_cola"] == 2
+        assert snap["ultimo_descarte_cola_llena_age_s"] is not None
+        assert snap["ultimo_descarte_cola_llena_age_s"] >= 0.0
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_resultados_conservados_se_entregan_al_recuperar_ce():
+    """Integración: con el bucle del emisor activo, los `res` conservados se entregan a CE."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente, cola_max=2)
+    a.start()
+    try:
+        # Encolar obs + res. El emisor los procesa en orden FIFO.
+        a.enviar_observacion("b1", {"tick": 1})
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        # Forzar desbordamiento: un `res` más desplaza la `obs` restante (si aún está).
+        a.enviar_resultado("b1", {"proposal_id": "p2", "status": "accepted"}, proposal_id="p2")
+
+        # Esperar a que el emisor procese la cola.
+        for _ in range(100):
+            if a._cola.qsize() == 0 and len(cliente.res) >= 1:
+                break
+            time.sleep(0.05)
+
+        # El `res` conservado se entregó a CE (ACK incluido).
+        assert len(cliente.res) >= 1, f"esperado al menos un res entregado, obtuve {cliente.res}"
+        assert any(r.get("proposal_id") == "p1" for _, _, r in cliente.res)
+        assert any(pid == "p1" for _, pid in cliente.acks)
+    finally:
+        a.cerrar()
+
+
+def test_politica_no_altera_orden_ni_identificadores_de_mensajes_en_cola():
+    """La política de descarte no altera `client_seq` ni el orden de los ítems que permanecen."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente, cola_max=3)
+    try:
+        # Cola: obs(1), res(2), obs(3).
+        a.enviar_observacion("b1", {"tick": 1})
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_observacion("b1", {"tick": 2})
+        items = _cola_items(a)
+        assert [it[2] for it in items] == [1, 2, 3]
+
+        # Nuevo `res` (seq 4) con cola llena: desplaza la `obs` más vieja (seq 1).
+        a.enviar_resultado("b1", {"proposal_id": "p2", "status": "accepted"}, proposal_id="p2")
+        items = _cola_items(a)
+        # Quedan: res(2), obs(3), res(4) — el orden relativo se preserva.
+        assert [it[2] for it in items] == [2, 3, 4]
+        assert [it[0] for it in items] == ["res", "obs", "res"]
+        # Los `client_seq` no se reutilizan ni se alteran.
+        seqs = [it[2] for it in items]
+        assert len(seqs) == len(set(seqs))  # sin duplicados
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
