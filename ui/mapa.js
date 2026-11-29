@@ -71,6 +71,11 @@
     // esta carga queda vieja y no debe escribir el estado (gana la última pedida).
     const seq = (estado.cargaSeq = (estado.cargaSeq || 0) + 1);
     $("estado").textContent = "Cargando…";
+    // Invalidar la miniatura del mundo anterior: se reconstruye con los píxeles
+    // y dimensiones del mundo activo en `prepararImagen()` / `dibujar()`.
+    // Sin esto, al cambiar de mundo con z < 1 se dibuja el mini del mundo previo
+    // con dimensiones incorrectas.
+    estado.mini = null;
     const d = "?dim=" + (dimension || 0);
     const [meta, elev, temp, hum, bioma, agua, caudal, rasgos] = await Promise.all([
       json("/api/mundos/" + nombre + "/meta" + d),

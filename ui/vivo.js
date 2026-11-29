@@ -61,6 +61,7 @@
     if (mismaConexion) { V.meta = meta; return; }   // sólo cambió el mapa que se mira: no se reconecta
     desconectar();
     V.nombre = nombre; V.meta = meta; V.habs = {}; V.efectos = []; V.eventos = []; V.sel = null; V.estado = null;
+    V.cerebro = null; V.cerebroNombre = null; V.animPrev = null;
     V.oscuro = null; V.ceniza = { canvas: null, v: -1, pedido: 0 }; V.nieve = { canvas: null, v: -1, pedido: 0 };
     if (window.Shell) window.Shell.ponerMundo(nombre);
     $("feed").innerHTML = ""; $("ficha")._html = null; $("ficha").innerHTML = "<p class='nota'>Elegí a alguien de la lista o en el mapa para ver qué piensa, a quién quiere y qué recuerda.</p>";
