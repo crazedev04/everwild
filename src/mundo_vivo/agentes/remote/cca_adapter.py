@@ -97,6 +97,20 @@ class MundoVivoRemoteAdapter:
         self._cola_llena_descartes: int = 0
         self._ultimo_descarte_cola_llena: Optional[float] = None
         self._registro_lock = threading.Lock()
+        # Estados de propuesta para trazabilidad e idempotencia (E2).
+        # Cada proposal_id transita: recibida -> entregada -> ejecutada -> resultado_enviada -> reconciliada.
+        # "recibida": cacheada tras pending_proposals (no implica ejecución).
+        # "entregada": sacada por propuesta_fresca/propuesta_disponible y dada al motor.
+        # "ejecutada": el motor aplicó la acción (ok o fallo, pero se ejecutó).
+        # "resultado_enviada": se llamó a enviar_resultado (se encoló para red).
+        # "reconciliada": anotada en decisiones y verificada con CE.
+        self.PROP_RECIBIDA = "recibida"
+        self.PROP_ENTREGADA = "entregada"
+        self.PROP_EJECUTADA = "ejecutada"
+        self.PROP_RESULTADO_ENVIADA = "resultado_enviada"
+        self.PROP_RECONCILIADA = "reconciliada"
+        self._propuesta_estado: dict[str, str] = {}
+        self._propuesta_tiempo_estado: dict[str, float] = {}
         self.errores = 0
         # Observabilidad: contadores y marcas de la última comunicación exitosa con
         # CE por tipo. El heartbeat los usa para distinguir "conectado" de "activo"
@@ -559,6 +573,13 @@ class MundoVivoRemoteAdapter:
                 self._ultimo_envio_ok = time.time()
                 self._ultimo_error = None
                 self._cb_record_success()
+                if proposal_id is not None:
+                    ahora = time.time()
+                    # 1) Resultado enviado a CE: transición ejecutada -> resultado_enviada.
+                    self.marcar_resultado_enviada(proposal_id)
+                    # 2) ACK enviado tras el resultado: CE lo recibió -> reconciliada.
+                    self.reconciliar_propuesta(proposal_id)
+                    self._propuesta_tiempo_estado[proposal_id] = ahora
                 return True
             except CcaError as exc:
                 status = getattr(exc, "status", None)
@@ -606,12 +627,18 @@ class MundoVivoRemoteAdapter:
                 return
             self._vistas.add(pid)
             self._propuestas.setdefault(brain_id, []).append(propuesta)
+            self._propuesta_estado[pid] = self.PROP_RECIBIDA
+            self._propuesta_tiempo_estado[pid] = time.time()
 
     def propuesta_disponible(self, brain_id: str) -> Optional[dict[str, Any]]:
         """Saca la próxima propuesta cacheada para un cerebro (no bloquea).
 
         Saltea las ya ejecutadas (evita doble ejecución por reentrega) y las marca como
-        ejecutadas al entregarlas, para que una reentrega no vuelva a disparar la acción.
+        entregadas al devolverlas, para que una reentrega no vuelva a disparar la acción.
+
+        Recibir una propuesta NO implica considerarla ejecutada: el estado pasa a
+        "entregada" cuando se entrega al motor, y a "ejecutada" solo cuando el motor
+        confirma la aplicación.
         """
         with self._lock:
             cola = self._propuestas.get(brain_id)
@@ -622,6 +649,8 @@ class MundoVivoRemoteAdapter:
                     continue
                 if pid is not None:
                     self._ejecutadas.add(pid)
+                    self._propuesta_estado[pid] = self.PROP_ENTREGADA
+                    self._propuesta_tiempo_estado[pid] = time.time()
                 self._propuestas_ejecutadas += 1
                 return p
         return None
@@ -646,7 +675,8 @@ class MundoVivoRemoteAdapter:
 
         Recorre la cola en orden LIFO (la más reciente primero). Las propuestas con
         `tick < tick_minimo` se marcan EXPIRED en CE y se descartan acá; la primera
-        fresca se entrega (marcada como ejecutada). Devuelve (propuesta, ids_expirados).
+        fresca se entrega (marcada como "entregada", no como "ejecutada").
+        Entregar una propuesta NO implica que el motor la haya ejecutado.
 
         Esto corrige la obsolescencia sistemática sin subir el umbral: en vez de
         rechazar la más vieja (FIFO) y dejar la fresca atascada, se descarta lo rancio
@@ -681,6 +711,8 @@ class MundoVivoRemoteAdapter:
                 del cola[idx]
                 if pid is not None:
                     self._ejecutadas.add(pid)
+                    self._propuesta_estado[pid] = self.PROP_ENTREGADA
+                    self._propuesta_tiempo_estado[pid] = time.time()
                 self._propuestas_ejecutadas += 1
                 fresca = p
                 break
@@ -701,6 +733,135 @@ class MundoVivoRemoteAdapter:
         for eid in expirados:
             self.expire(brain_id, eid)
         return fresca, expirados
+
+    def marcar_propuesta_ejecutada(self, proposal_id: str) -> bool:
+        """Marca una propuesta como "ejecutada": el motor aplicó la acción (ok o fallo).
+
+        Llama el motor tras aplicar la acción de la propuesta. Distingue "entregada"
+        (sacada de la cola para el motor) de "ejecutada" (el motor confirmó aplicación).
+        """
+        if not proposal_id:
+            return False
+        with self._lock:
+            estado_actual = self._propuesta_estado.get(proposal_id)
+            if estado_actual in (self.PROP_RECIBIDA, self.PROP_ENTREGADA):
+                self._propuesta_estado[proposal_id] = self.PROP_EJECUTADA
+                self._propuesta_tiempo_estado[proposal_id] = time.time()
+                return True
+            if estado_actual == self.PROP_EJECUTADA:
+                return True  # idempotente
+        return False
+
+    def marcar_resultado_enviada(self, proposal_id: str) -> bool:
+        """Marca una propuesta como "resultado_enviada": se llamó a enviar_resultado.
+
+        Se invoca desde _emitir tras un envío exitoso de resultado.
+        """
+        if not proposal_id:
+            return False
+        with self._lock:
+            if self._propuesta_estado.get(proposal_id) in (
+                self.PROP_RECIBIDA,
+                self.PROP_ENTREGADA,
+                self.PROP_EJECUTADA,
+            ):
+                self._propuesta_estado[proposal_id] = self.PROP_RESULTADO_ENVIADA
+                self._propuesta_tiempo_estado[proposal_id] = time.time()
+                return True
+        return False
+
+    def reconciliar_propuesta(self, proposal_id: str, decision_id: Optional[str] = None) -> bool:
+        """Marca una propuesta como "reconciliada": anotada en decisiones y verificada con CE.
+
+        Es el estado terminal de trazabilidad completa: propuesta → entrega → ejecución
+        → resultado enviado → reconciliado con CE.
+        """
+        if not proposal_id:
+            return False
+        with self._lock:
+            if self._propuesta_estado.get(proposal_id) in (
+                self.PROP_EJECUTADA,
+                self.PROP_RESULTADO_ENVIADA,
+            ):
+                self._propuesta_estado[proposal_id] = self.PROP_RECONCILIADA
+                self._propuesta_tiempo_estado[proposal_id] = time.time()
+                return True
+        return False
+
+    def estado_propuesta(self, proposal_id: str) -> Optional[str]:
+        """Devuelve el estado actual de una propuesta (o None si no existe)."""
+        with self._lock:
+            return self._propuesta_estado.get(proposal_id)
+
+    def distribucion_estados_propuesta(self) -> dict[str, int]:
+        """Conteo de propuestas por estado. Útil para diagnóstico de integridad cognitiva."""
+        with self._lock:
+            conteo: dict[str, int] = {
+                self.PROP_RECIBIDA: 0,
+                self.PROP_ENTREGADA: 0,
+                self.PROP_EJECUTADA: 0,
+                self.PROP_RESULTADO_ENVIADA: 0,
+                self.PROP_RECONCILIADA: 0,
+            }
+            for estado in self._propuesta_estado.values():
+                conteo[estado] = conteo.get(estado, 0) + 1
+            return conteo
+
+    def detectar_anomalias_integridad(self, umbral_atascado_s: float = 60.0) -> list[dict[str, Any]]:
+        """Detecta propuestas atascadas en estados intermedios (sin llegar a reconciliada).
+
+        Anomalías de integridad cognitiva:
+        - entregada_sin_ejecutar: el motor recibió la propuesta pero nunca llamó a
+          registrar_resultado (se quedó en "entregada" más de `umbral_atascado_s`).
+        - ejecutada_sin_resultado: el motor ejecutó pero el resultado nunca se envió
+          (se quedó en "ejecutada" más de `umbral_atascado_s`).
+        - resultado_sin_reconciliar: el resultado se envió pero el ACK nunca se confirmó
+          (se quedó en "resultado_enviada" más de `umbral_atascado_s`).
+
+        Devuelve una lista de dicts con proposal_id, cerebro, estado_atascado y age_s.
+        """
+        import time as _t
+        ahora = _t.time()
+        anomalías: list[dict[str, Any]] = []
+        with self._lock:
+            estados = dict(self._propuesta_estado)
+            tiempos = dict(self._propuesta_tiempo_estado)
+        for pid, estado in estados.items():
+            if estado == self.PROP_RECONCILIADA:
+                continue  # estado terminal: OK
+            t_entrada = tiempos.get(pid)
+            if t_entrada is None:
+                continue
+            age = ahora - t_entrada
+            if age < umbral_atascado_s:
+                continue
+            # Buscar a qué cerebro pertenece esta propuesta.
+            cerebro = self._cerebro_de_propuesta(pid)
+            anomalía = {
+                "proposal_id": pid,
+                "cerebro": cerebro,
+                "estado_atascado": estado,
+                "age_s": round(age, 1),
+            }
+            if estado == self.PROP_ENTREGADA:
+                anomalía["tipo"] = "entregada_sin_ejecutar"
+            elif estado == self.PROP_EJECUTADA:
+                anomalía["tipo"] = "ejecutada_sin_resultado"
+            elif estado == self.PROP_RESULTADO_ENVIADA:
+                anomalía["tipo"] = "resultado_sin_reconciliar"
+            else:
+                anomalía["tipo"] = f"estado_desconocido:{estado}"
+            anomalías.append(anomalía)
+        return anomalías
+
+    def _cerebro_de_propuesta(self, proposal_id: str) -> Optional[str]:
+        """Busca a qué cerebro pertenece una proposal_id (recorre las colas)."""
+        with self._lock:
+            for brain_id, cola in self._propuestas.items():
+                for p in cola:
+                    if p.get("proposal_id") == proposal_id:
+                        return brain_id
+        return None
 
     def pendientes(self) -> int:
         with self._lock:
@@ -735,4 +896,6 @@ class MundoVivoRemoteAdapter:
             "ultimo_envio_ok_age_s": None if self._ultimo_envio_ok is None else round(now - self._ultimo_envio_ok, 1),
             "ultimo_consume_ok_age_s": None if self._ultimo_consume_ok is None else round(now - self._ultimo_consume_ok, 1),
             "ultimo_error": self._ultimo_error,
+            "estados_propuesta": self.distribucion_estados_propuesta(),
+            "anomalias_integridad": self.detectar_anomalias_integridad(),
         }

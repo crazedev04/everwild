@@ -19,6 +19,24 @@ PROVISIONES = {
     "energia_W": ("hace falta corriente al lado.", "hace falta más corriente de la que da esto."),
 }
 
+# Zona térmica de una fogata encendida: una cuadrícula 3×3 centrada en su celda, NO un radio.
+# Aporte relativo (0..1) que multiplica el `calor_C` de la estructura:
+#   centro (la fogata)     -> máximo
+#   4 celdas ortogonales   -> alto
+#   4 esquinas             -> medio
+#   fuera de las 9 celdas  -> nada
+# Se aplica sólo al calor de CONFORT (`trabajo=False`, el que sienten los habitantes); el
+# calor de FABRICACIÓN (`trabajo=True`) conserva su núcleo para no cambiar qué se puede
+# fabricar al lado del fuego. Varias fogatas se combinan por MÁXIMO (nunca por suma), así
+# dos fuegos superpuestos no generan valores físicamente absurdos.
+FUEGO_3X3_CENTRO = 1.0
+FUEGO_3X3_ORTOGONAL = 0.66
+FUEGO_3X3_ESQUINA = 0.33
+# Fracción del `calor_C` a partir de la cual una celda cuenta como "zona térmica efectiva"
+# (centro u ortogonal): por encima de esto el habitante ya se está calentando y no hace
+# falta moverse. La esquina (0,33) queda por debajo a propósito.
+FUEGO_3X3_COMODO = 0.5
+
 
 class FabricacionMixin:
     # ------------------------------------------------------- datos de recetas
@@ -110,6 +128,24 @@ class FabricacionMixin:
         nucleo = self.celdas(float(p.get("nucleo_m", e.get("radio_m", 6.0))), minimo=1.0)
         return min(nucleo, radio), radio, str(p.get("caida", "escalon"))
 
+    @staticmethod
+    def _aporte_fogata_3x3(fx: float, fy: float, x: float, y: float) -> float:
+        """Factor 0..1 de la zona térmica 3×3 de una fogata en su celda (fx,fy) vista desde (x,y).
+
+        Se trabaja en celdas enteras (la cuadrícula es de celdas, no de metros): la fogata
+        ocupa su celda y la influencia llega a las ocho celdas vecinas. Devuelve 0 fuera de
+        las nueve celdas, así una fogata no calienta más allá de su zona.
+        """
+        ox = int(round(x)) - int(round(fx))
+        oy = int(round(y)) - int(round(fy))
+        if ox == 0 and oy == 0:
+            return FUEGO_3X3_CENTRO
+        if abs(ox) + abs(oy) == 1:          # cuatro ortogonales
+            return FUEGO_3X3_ORTOGONAL
+        if abs(ox) == 1 and abs(oy) == 1:   # cuatro esquinas
+            return FUEGO_3X3_ESQUINA
+        return 0.0
+
     def _provisto_en(self, x: float, y: float, campo: str, trabajo: bool = True) -> float:
         """Cuánto de `campo` (grados, vatios) hay en un punto. Es el MÁXIMO, no la suma."""
         mejor = 0.0
@@ -121,8 +157,15 @@ class FabricacionMixin:
             nuc, rad, curva = self._alcance(est)
             if key == "fogata":
                 for f in self.fogatas:
-                    d = math.hypot(f["x"] - x, f["y"] - y)
-                    k = 1.0 if d <= nuc else (0.0 if trabajo else self._caida(d, nuc, rad, curva))
+                    if f.get("hasta", 0.0) <= self.t:    # fogata apagada: no aporta calor
+                        continue
+                    if trabajo:
+                        # Calor de fabricación: núcleo intacto (no cambia qué se fabrica).
+                        d = math.hypot(f["x"] - x, f["y"] - y)
+                        k = 1.0 if d <= nuc else 0.0
+                    else:
+                        # Calor de confort: cuadrícula térmica 3×3 centrada en la fogata.
+                        k = self._aporte_fogata_3x3(f["x"], f["y"], x, y)
                     if k:
                         mejor = max(mejor, provee * k)
             else:

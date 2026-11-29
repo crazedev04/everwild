@@ -167,5 +167,77 @@ class TestCalor(unittest.TestCase):
         self.assertEqual(alcanzable, 1500.0, "la metalurgia necesita 1500 °C al alcance")
 
 
+class TestZonaTermica3x3(unittest.TestCase):
+    """La fogata calienta una cuadrícula 3×3 (centro > ortogonal > esquina > nada), no un radio.
+
+    El calor de CONFORT (`trabajo=False`) es lo que siente el habitante; el de FABRICACIÓN
+    (`trabajo=True`) conserva el núcleo de siempre para no cambiar qué se puede fabricar.
+    """
+
+    def _mundo_frio(self, cx=32, cy=32):
+        m = generar_mundo(7, 64, 64, 50)
+        s = Simulacion(m["capas"], m["meta"])
+        s.ajustes["modulos"]["frio"] = True
+        s.ajustes["modulos"]["fauna"] = False
+        for yy in range(cy - 2, cy + 3):          # bloque frío 5×5 para que el gradiente se vea
+            for xx in range(cx - 2, cx + 3):
+                s.terreno.temperatura[yy, xx] = -12.0
+        return s, cx, cy
+
+    def _fogata(self, s, cx, cy, hasta=1e9):
+        s.fogatas.append({"x": float(cx), "y": float(cy), "hasta": hasta, "dueno": 1})
+
+    def test_distribucion_3x3(self):
+        s, cx, cy = self._mundo_frio()
+        self._fogata(s, cx, cy)
+        g = lambda ox, oy: s._grados_en(cx + ox, cy + oy, trabajo=False)
+        self.assertEqual(g(0, 0), 600.0)     # centro
+        self.assertEqual(g(0, 1), 396.0)     # ortogonal  (0.66)
+        self.assertEqual(g(1, 0), 396.0)
+        self.assertEqual(g(1, 1), 198.0)     # esquina    (0.33)
+        self.assertEqual(g(2, 0), 0.0)       # exterior: nada
+        self.assertEqual(g(-1, -1), 198.0)
+
+    def test_fogata_apagada_no_calienta(self):
+        s, cx, cy = self._mundo_frio()
+        self._fogata(s, cx, cy, hasta=s.t - 1.0)     # ya se apagó
+        self.assertEqual(s._grados_en(cx, cy, trabajo=False), 0.0)
+
+    def test_dos_fogatas_no_suman(self):
+        """Dos fuegos superpuestos siguen dando 600, no 1200: es el máximo, no la suma."""
+        s, cx, cy = self._mundo_frio()
+        self._fogata(s, cx, cy)
+        self._fogata(s, cx + 1, cy)                  # la celda (cx,cy) cae en la ortogonal de la 2ª
+        self.assertEqual(s._grados_en(cx, cy, trabajo=False), 600.0)
+
+    def test_fabricacion_conserva_el_nucleo(self):
+        """El calor de fabricación no cambia: dentro del núcleo (≤1 celda) da 600; la esquina, 0."""
+        s, cx, cy = self._mundo_frio()
+        self._fogata(s, cx, cy)
+        self.assertEqual(s._grados_en(cx, cy, trabajo=True), 600.0)   # centro
+        self.assertEqual(s._grados_en(cx, cy + 1, trabajo=True), 600.0)  # ortogonal: d=1 ≤ núcleo
+        self.assertEqual(s._grados_en(cx + 1, cy + 1, trabajo=True), 0.0)  # esquina: d>1
+
+    def test_la_fogata_baja_la_severidad_del_frio(self):
+        """Fisiología real: cerca del fuego el habitante se enfría menos que lejos."""
+        s, cx, cy = self._mundo_frio()
+        h = HabitanteSim(1, "T", float(cx), float(cy), salud=100, sed=0, energia=90)
+        h.hambre = 0
+        s.habitantes[h.id] = h
+
+        def calor_en(ox, oy):
+            h.x, h.y = float(cx + ox), float(cy + oy)
+            return 100.0 - 100.0 * s.severidad_frio(h)
+
+        sin_centro = calor_en(0, 0)          # bloque frío, sin fuego
+        self._fogata(s, cx, cy)
+        centro = calor_en(0, 0)
+        esquina = calor_en(1, 1)
+        exterior = calor_en(2, 0)
+        self.assertGreater(centro, sin_centro, "la fogata tiene que subir la temperatura percibida")
+        self.assertGreater(centro, esquina, "centro calienta más que la esquina")
+        self.assertEqual(exterior, sin_centro, "fuera de la zona 3×3 la fogata no cambia nada")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -610,6 +610,9 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
              "observable_changes": []},
             proposal_id=pid,
         )
+        # El motor confirmó la aplicación de la propuesta: transición "entregada" -> "ejecutada".
+        if pid is not None:
+            self._adapter.marcar_propuesta_ejecutada(pid)
         # Dejar anotado QUÉ decidió y por qué. El padre lo hacía y este override lo
         # había perdido: en el mundo `das` quedaron 875 decisiones tomadas con la tabla
         # `decisiones` vacía, que es de donde la ficha saca «lo que pensó». No se
@@ -646,12 +649,16 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         return self._adapter.pendientes()
 
     def estado(self, sim: Simulacion) -> dict:
+        dist = self._adapter.distribucion_estados_propuesta()
+        anomalias = self._adapter.detectar_anomalias_integridad()
         return {
             "cerebro": self.nombre,
             "decisiones": self._decisiones,
             "rechazos_obsoletos": self._rechazos_obsoletos,
             "errores_transporte": self._adapter.errores,
             "propuestas_pendientes": self._adapter.pendientes(),
+            "estados_propuesta": dist,
+            "anomalias_integridad": len(anomalias),
         }
 
     def snapshot(self) -> dict:

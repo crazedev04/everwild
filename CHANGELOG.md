@@ -1,5 +1,36 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Integridad cognitiva CE↔Mundo Vivo (E2)
+
+### Nuevo
+- **Estados de propuesta para trazabilidad de integridad**: cada proposal_id transita por `recibida` (cacheada desde CE) → `entregada` (entregada al motor) → `ejecutada` (el motor confirmó aplicación en `registrar_resultado`) → `resultado_enviada` (resultado enviado a CE por el emisor) → `reconciliada` (ACK enviado tras el resultado, CE lo recibió). Estados en `MundoVivoRemoteAdapter._propuesta_estado`, con marca de tiempo por transición en `_propuesta_tiempo_estado`.
+- **Detección de anomalías de integridad cognitiva**: `MundoVivoRemoteAdapter.detectar_anomalias_integridad()` identifica propuestas atascadas en estados intermedios: `entregada_sin_ejecutar` (el motor nunca llamó a `registrar_resultado`), `ejecutada_sin_resultado` (el motor ejecutó pero el resultado nunca se envió), `resultado_sin_reconciliar` (el resultado se envió pero el ACK no se confirmó). Umbral configurable (default 60 s).
+- **Métricas de integridad en `estado()` y `snapshot()`**: el cerebro remoto reporta `estados_propuesta` (conteo por estado) y `anomalias_integridad` (cantidad de propuestas atascadas), expuesto al heartbeat y al panel de cerebro.
+
+### Arreglado
+- **`propuesta_disponible` / `propuesta_fresca` marcan 'entregada' (no 'ejecutada')**: recibir una propuesta no implica que se haya ejecutado; el motor confirma la ejecución por separado vía `registrar_resultado`. Esto evita contar como ejecutada una propuesta que el motor nunca llegó a aplicar.
+
+### Verificación
+- 12 pruebas nuevas en `tests/test_cerebro_remoto.py`: transiciones `recibida→entregada→ejecutada→reconciliada`, idempotencia de `marcar_propuesta_ejecutada`, distribución de estados, 4 casos de anomalía (entregada sin ejecutar, ejecutada sin resultado, resultado sin reconciliar, recibida sin entregar), ausencia de anomalía cuando todo está reconciliado, y `estado()` con conteo de anomalías. Suite remota: 128 passed; el fallo de `test_mundos_nuevos_nacen_conectados_a_ce` (falta `fastapi` en el entorno) es previo e idéntico en la rama base.
+
+## Sin publicar — Pensamiento: el destino se muestra sólo si la acción se desplaza
+
+### Arreglado
+- **`_pensamiento_de` ya no inventa un desplazamiento en acciones que no se mueven**: antes agregaba `(voy por {destino})` a cualquier propuesta con `parameters.target`, así que una decisión `rest` con `target="comida"` (CE lo manda igual en acciones que no lo usan) se mostraba como «Estoy cansado: me voy a acostar (voy por comida)». Ahora el destino sólo se muestra para acciones que realmente van hacia él (`drink, eat, gather, move_to, explore, ir, buscar, juntar, fabricar, encender, tomar_fuego, usar, cocinar, curar, beber, comer`); `rest`, `wait`, `esperar` y demás lo omiten. La ejecución física no cambia (se seguía durmiendo); el arreglo es sólo del texto explicativo que ve la ficha. Constante `_ACCIONES_CON_DESTINO` en `agentes/cerebro_cognitivo.py`.
+
+### Verificación
+- 7 pruebas nuevas en `tests/test_cerebro_remoto.py` (`rest`/`wait`/`esperar` omiten destino; `drink`/`eat` lo conservan; el resto del catálogo respeta su semántica). Suite remota + cognitiva: 112 passed; el fallo de `test_cerebro_cognitivo` (20 días) es previo e idéntico en la rama base.
+
+## Sin publicar — Zona térmica 3×3 y `warm` que se desplaza al fuego
+
+### Arreglado
+- **La fogata calienta una cuadrícula 3×3, no un radio**: el calor de **confort** (`trabajo=False`, el que siente el habitante) deja la caída radial y pasa a una zona 3×3 centrada en la celda de la fogata —centro aporte máximo (600 °C), cuatro ortogonales alto (0,66 → 396 °C), cuatro esquinas medio (0,33 → 198 °C), fuera nada—; se ignoran las fogatas apagadas (`hasta <= t`) y varias fogatas se combinan por **máximo** (nunca por suma, así dos fuegos no dan 1200). El calor de **fabricación** (`trabajo=True`) conserva el núcleo escalonado de siempre, así que no cambia nada de lo que se puede fabricar al lado del fuego. Constantes en `motor/fabricacion.py` (`FUEGO_3X3_*`) y helper `_aporte_fogata_3x3`.
+- **`warm` ya no espera clavado: se desplaza a una celda calentada**: antes, con `calor` crítico y fuego a la vista, el cerebro remoto traducía `warm` a `esperar 30` sin moverse —y si estaba fuera del radio no calentaba nunca—. Ahora `_calentarse` comprueba si ya está en zona térmica efectiva (aporte ≥ 0,5 del tope: centro u ortogonal) y entonces espera; si no, `_celda_calida_alcance` elige una celda de la 3×3 (ortogonal preferida, esquina si no), respetando caminabilidad, obstáculos y sin pisar la celda del fuego ni la de otro habitante, y emite `ir`. Si no hay fogata encendida, ninguna celda alcanzable, o la mejor celda es la que ya ocupa, devuelve `None` (CE replanifica, sin falso éxito). La recuperación es física real: un habitante a −5 °C percibidos fuera de la zona pasa a ~47 °C en la ortogonal.
+
+### Verificación
+- 5 pruebas nuevas en `tests/test_calor.py` (distribución 3×3 exacta 600/396/198/0; fogata apagada no calienta; dos fogatas no suman; fabricación conserva el núcleo; la fogata baja la severidad del frío y el exterior no cambia). 2 pruebas de `tests/test_hogar.py` reescritas del radial viejo a la 3×3. 1 prueba de `tests/test_cerebro_remoto.py` reescrita: `warm` espera en zona efectiva, va a la 3×3 desde el exterior, y `None` sin fuego.
+- Suites relevantes en verde: `test_calor` 21, `test_hogar` 15, `test_cerebro_remoto` 78 (incluye la integración con CE real), `test_metalurgia`+`test_electricidad`+`test_fauna` 157. El fallo de `test_cerebro_cognitivo` (20 días) y los módulos que no colectan (`mundo_vivo.motor.generador` inexistente) son previos e idénticos en la rama base.
+
 ## Sin publicar — Catálogo dinámico de capacidades (MV es la fuente de verdad)
 
 ### Nuevo

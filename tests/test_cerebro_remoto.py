@@ -2682,3 +2682,322 @@ def test_heartbeat_no_bloquea_ciclo_simulacion_si_ce_caido():
         assert brain.recuperaciones >= 1, "el heartbeat debió intentar recuperación al menos una vez"
     finally:
         hb.stop()
+
+
+# ------------------------------------------------------------------ E2: integración del flujo completo (estados cognitivos)
+
+def test_flujo_completo_propuesta_hasta_reconciliada():
+    """Flujo real: recibida -> entregada -> ejecutada -> resultado_enviada -> reconciliada.
+
+    Usa el bucle del emisor real (adapter.start) para que el envío de resultado y el ACK
+    ocurran por el transporte, no por llamada directa a métodos internos.
+    """
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a.start()
+    try:
+        # 1) Consumidor recibe propuesta desde CE -> estado "recibida"
+        a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+        assert a.estado_propuesta("p1") == "recibida"
+
+        # 2) Cerebro la toma para el motor -> estado "entregada" (NO "ejecutada")
+        prop = a.propuesta_disponible("b1")
+        assert prop is not None
+        assert prop["proposal_id"] == "p1"
+        assert a.estado_propuesta("p1") == "entregada"
+
+        # 3) Motor confirma aplicación -> estado "ejecutada"
+        assert a.marcar_propuesta_ejecutada("p1") is True
+        assert a.estado_propuesta("p1") == "ejecutada"
+
+        # 4) Cerebro envía resultado -> se encola; el emisor lo procesa y marca
+        #    "resultado_enviada" -> "reconciliada" tras el ACK
+        a.enviar_resultado(
+            "b1",
+            {"proposal_id": "p1", "status": "accepted"},
+            proposal_id="p1",
+        )
+
+        # Esperar a que el emisor procese la cola (bucle real, no llamada directa)
+        for _ in range(50):
+            if a.estado_propuesta("p1") == "reconciliada":
+                break
+            time.sleep(0.05)
+
+        assert a.estado_propuesta("p1") == "reconciliada", (
+            f"propuesta no se reconcilió; estado={a.estado_propuesta('p1')}"
+        )
+        # El ACK debió ir por red
+        assert any(pid == "p1" for _, pid in cliente.acks), (
+            f"ACK no enviado por red; acks={cliente.acks}"
+        )
+    finally:
+        a.cerrar()
+
+
+def test_propuesta_entregada_no_avanza_a_ejecutada_sin_motor():
+    """Una propuesta entregada pero nunca ejecutada nunca se conta como ejecutada.
+
+    `propuesta_disponible` marca "entregada"; solo `marcar_propuesta_ejecutada`
+    (llamada desde `registrar_resultado` tras aplicar la acción) avanza a "ejecutada".
+    """
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a.start()
+    try:
+        a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+        assert a.estado_propuesta("p1") == "recibida"
+
+        prop = a.propuesta_disponible("b1")
+        assert prop is not None
+        assert a.estado_propuesta("p1") == "entregada"
+
+        # Sin llamar a marcar_propuesta_ejecutada, el estado se queda en "entregada"
+        # aunque pase el tiempo. Nunca es "ejecutada".
+        assert a.estado_propuesta("p1") != "ejecutada"
+        dist = a.distribucion_estados_propuesta()
+        assert dist["entregada"] == 1
+        assert dist["ejecutada"] == 0
+
+        # Detectar anomalía: entregada demasiado tiempo sin ejecutar
+        a._propuesta_tiempo_estado["p1"] = time.time() - 120.0
+        anomalias = a.detectar_anomalias_integridad(umbral_atascado_s=60.0)
+        assert len(anomalias) == 1
+        assert anomalias[0]["tipo"] == "entregada_sin_ejecutar"
+    finally:
+        a.cerrar()
+
+
+def test_resultado_no_marcado_como_enviado_antes_de_confirmar_emisor():
+    """El estado "resultado_enviada" solo se fija tras confirmar envío exitoso.
+
+    Si el emisor aún no procesó la cola, la propuesta sigue en "ejecutada" (o el
+    estado anterior), nunca salta a "resultado_enviada" solo por encolar.
+    """
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a.start()
+    try:
+        a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+        a.propuesta_disponible("b1")
+        a.marcar_propuesta_ejecutada("p1")
+        assert a.estado_propuesta("p1") == "ejecutada"
+
+        # Encolar resultado pero no esperar al emisor: estado sigue siendo "ejecutada"
+        a.enviar_resultado(
+            "b1",
+            {"proposal_id": "p1", "status": "accepted"},
+            proposal_id="p1",
+        )
+        assert a.estado_propuesta("p1") == "ejecutada", (
+            "el estado no debe cambiar solo por encolar; hay que esperar al emisor"
+        )
+
+        # Dejar que el emisor procese
+        for _ in range(50):
+            if a.estado_propuesta("p1") == "reconciliada":
+                break
+            time.sleep(0.05)
+
+        assert a.estado_propuesta("p1") == "reconciliada"
+        assert any(pid == "p1" for _, pid in cliente.acks)
+    finally:
+        a.cerrar()
+
+
+def test_interrupcion_cerrar_con_resultado_en_cola_intenta_envio_final():
+    """Al cerrar con un resultado pendiente, `cerrar` vacía la cola intentando envío final.
+
+    Si el emisor no alcanzó a procesar el resultado antes del cierre, `cerrar` lo
+    intenta con `final=True` (ignora el stop). El estado de la propuesta depende de
+    si ese envío final tuvo éxito o no.
+    """
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a.start()
+    try:
+        a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+        a.propuesta_disponible("b1")
+        a.marcar_propuesta_ejecutada("p1")
+        assert a.estado_propuesta("p1") == "ejecutada"
+
+        # Encolar resultado y cerrar inmediatamente (el emisor no alcanza a procesar)
+        a.enviar_resultado(
+            "b1",
+            {"proposal_id": "p1", "status": "accepted"},
+            proposal_id="p1",
+        )
+        a.cerrar()
+
+        # `cerrar` intenta enviar con final=True. Con ClienteFalso (sin fallos),
+        # el envío final debe haber tenido éxito y la propuesta queda reconciliada.
+        assert a.estado_propuesta("p1") == "reconciliada", (
+            f"tras cierre con trabajo pendiente, estado={a.estado_propuesta('p1')}"
+        )
+        assert any(pid == "p1" for _, pid in cliente.acks)
+    finally:
+        # `cerrar` ya se llamó; llamar de nuevo es inofensivo (start retorna si ya existe)
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ------------------------------------------------------------------ E2: integridad cognitiva (estados de propuesta)
+
+def test_estado_propuesta_recibida_al_cachear():
+    """Al cachear una propuesta su estado es 'recibida' (no 'ejecutada')."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    assert a.estado_propuesta("p1") == "recibida"
+
+
+def test_estado_propuesta_entregada_al_sacar_de_cola():
+    """propuesta_disponible marca 'entregada', no 'ejecutada'."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    prop = a.propuesta_disponible("b1")
+    assert prop is not None
+    assert prop["proposal_id"] == "p1"
+    assert a.estado_propuesta("p1") == "entregada"
+
+
+def test_estado_propuesta_ejecutada_al_confirmar_motor():
+    """marcar_propuesta_ejecutada pasa de 'entregada' a 'ejecutada'."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")  # entrega
+    assert a.estado_propuesta("p1") == "entregada"
+    assert a.marcar_propuesta_ejecutada("p1") is True
+    assert a.estado_propuesta("p1") == "ejecutada"
+
+
+def test_marcar_propuesta_ejecutada_idempotente():
+    """Llamar dos veces marcar_propuesta_ejecutada no falla."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")
+    assert a.marcar_propuesta_ejecutada("p1") is True
+    assert a.marcar_propuesta_ejecutada("p1") is True  # idempotente
+    assert a.estado_propuesta("p1") == "ejecutada"
+
+
+def test_estado_propuesta_reconciliada_tras_emitir_resultado():
+    """En _emitir, tras enviar resultado + ACK, la propuesta queda 'reconciliada'."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")
+    a.marcar_propuesta_ejecutada("p1")
+    a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+    # Forzar envío inmediato del bucle de emisor
+    time.sleep(0.3)
+    assert a.estado_propuesta("p1") == "reconciliada"
+
+
+def test_distribucion_estados_propuesta():
+    """distribucion_estados_propuesta cuenta propuestas por estado."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a._cachear("b1", {"proposal_id": "p2", "payload": {"action_type": "eat"}})
+    a.propuesta_disponible("b1")  # p1 -> entregada
+    dist = a.distribucion_estados_propuesta()
+    assert dist["recibida"] == 1   # p2
+    assert dist["entregada"] == 1  # p1
+    assert dist["ejecutada"] == 0
+    assert dist["resultado_enviada"] == 0
+    assert dist["reconciliada"] == 0
+
+
+def test_detectar_anomalias_entregada_sin_ejecutar():
+    """Propuesta 'entregada' demasiado tiempo => anomalía entregada_sin_ejecutar."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")  # entregada
+    # Simular que pasó mucho tiempo sin ejecutar
+    a._propuesta_tiempo_estado["p1"] = time.time() - 120.0
+    anomalias = a.detectar_anomalias_integridad(umbral_atascado_s=60.0)
+    assert len(anomalias) == 1
+    assert anomalias[0]["tipo"] == "entregada_sin_ejecutar"
+    assert anomalias[0]["proposal_id"] == "p1"
+    assert anomalias[0]["estado_atascado"] == "entregada"
+    assert anomalias[0]["age_s"] > 60.0
+
+
+def test_detectar_anomalias_ejecutada_sin_resultado():
+    """Propuesta 'ejecutada' demasiado tiempo => anomalía ejecutada_sin_resultado."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")
+    a.marcar_propuesta_ejecutada("p1")  # ejecutada, sin enviar_resultado
+    a._propuesta_tiempo_estado["p1"] = time.time() - 120.0
+    anomalias = a.detectar_anomalias_integridad(umbral_atascado_s=60.0)
+    assert len(anomalias) == 1
+    assert anomalias[0]["tipo"] == "ejecutada_sin_resultado"
+    assert anomalias[0]["proposal_id"] == "p1"
+
+
+def test_detectar_anomalias_resultado_sin_reconciliar():
+    """Propuesta 'resultado_enviada' demasiado tiempo => anomalía resultado_sin_reconciliar."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")
+    a.marcar_propuesta_ejecutada("p1")
+    a.marcar_resultado_enviada("p1")  # resultado_enviada, sin reconciliar
+    a._propuesta_tiempo_estado["p1"] = time.time() - 120.0
+    anomalias = a.detectar_anomalias_integridad(umbral_atascado_s=60.0)
+    assert len(anomalias) == 1
+    assert anomalias[0]["tipo"] == "resultado_sin_reconciliar"
+    assert anomalias[0]["proposal_id"] == "p1"
+
+
+def test_no_detecta_anomalias_si_todo_reconciliado():
+    """Propuesta 'reconciliada' no genera anomalía aunque sea antigua."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    a.propuesta_disponible("b1")
+    a.marcar_propuesta_ejecutada("p1")
+    a.reconciliar_propuesta("p1")
+    a._propuesta_tiempo_estado["p1"] = time.time() - 120.0  # antigua pero reconciliada
+    anomalias = a.detectar_anomalias_integridad(umbral_atascado_s=60.0)
+    assert len(anomalias) == 0
+
+
+def test_detectar_anomalias_recibida_sin_entregar():
+    """Propuesta 'recibida' demasiado tiempo => anomalía (entregada_sin_ejecutar por caída en entrega)."""
+    cliente = ClienteFalso()
+    a = _adaptador_con_cliente(cliente)
+    a._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    # Nunca se saca de la cola: queda en 'recibida'
+    a._propuesta_tiempo_estado["p1"] = time.time() - 120.0
+    anomalias = a.detectar_anomalias_integridad(umbral_atascado_s=60.0)
+    assert len(anomalias) == 1
+    assert anomalias[0]["proposal_id"] == "p1"
+    assert anomalias[0]["estado_atascado"] == "recibida"
+
+
+def test_estado_incluye_anomalias_integridad():
+    """estado() del cerebro remoto incluye el conteo de anomalías de integridad."""
+    from mundo_vivo.agentes.cerebro_cognitivo_remoto import CerebroCognitivoRemoto
+    cerebro = CerebroCognitivoRemoto.__new__(CerebroCognitivoRemoto)
+    cerebro._decisiones = 0
+    cerebro._rechazos_obsoletos = 0
+    cerebro._adapter = _adaptador_con_cliente(ClienteFalso())
+    cerebro._adapter._cachear("b1", {"proposal_id": "p1", "payload": {"action_type": "drink"}})
+    cerebro._adapter.propuesta_disponible("b1")
+    cerebro._adapter._propuesta_tiempo_estado["p1"] = time.time() - 120.0
+    sim = _FakeSim()
+    est = cerebro.estado(sim)
+    assert "anomalias_integridad" in est
+    assert est["anomalias_integridad"] == 1
+    assert "estados_propuesta" in est
+    assert est["estados_propuesta"]["entregada"] == 1

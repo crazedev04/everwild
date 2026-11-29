@@ -19,27 +19,38 @@ def _fogata(s, x, y):
 
 class TestCalorConCaida(unittest.TestCase):
     def test_el_nucleo_abriga_pleno_y_mas_lejos_abriga_menos(self):
+        """Zona térmica 3×3: centro abriga más que ortogonal, ortogonal más que esquina,
+        y fuera de las 9 celdas no abriga. Se mide por celda (la cuadrícula es de celdas)."""
         s, h = _mundo()
-        _fogata(s, h.x, h.y)
-        encima = s.calor_de_estructuras(h)
-        self.assertAlmostEqual(encima, 0.25, places=3, msg="encima de las brasas, el 0,25 de siempre")
-        nuc = s.celdas(6.0, minimo=1.0)
-        rad = s.celdas(20.0, minimo=1.5)
-        h.x += nuc + (rad - nuc) * 0.5
-        medio = s.calor_de_estructuras(h)
-        self.assertGreater(medio, encima, "a mitad de camino abriga menos que encima")
-        self.assertLess(medio, 1.0, "pero algo abriga: ya no es todo o nada")
-        h.x += rad
-        self.assertEqual(s.calor_de_estructuras(h), 1.0, "pasado el radio no abriga nada")
+        cx, cy = int(h.x), int(h.y)
+        _fogata(s, float(cx), float(cy))
+
+        def calor(ox, oy):
+            h.x, h.y = float(cx + ox), float(cy + oy)
+            return s.calor_de_estructuras(h)
+
+        centro = calor(0, 0)        # 600 °C → f=1    → multiplicador 0,25
+        ortogonal = calor(0, 1)     # 396 °C → f=0,66
+        esquina = calor(1, 1)       # 198 °C → f=0,33
+        exterior = calor(2, 0)      # 0 °C   → no abriga
+        self.assertAlmostEqual(centro, 0.25, places=3, msg="encima de las brasas, el 0,25 de siempre")
+        self.assertLess(centro, ortogonal, "más cerca del fuego abriga más (menor multiplicador)")
+        self.assertLess(ortogonal, esquina, "la ortogonal abriga más que la esquina")
+        self.assertLess(esquina, exterior, "la esquina abriga, el exterior no")
+        self.assertEqual(exterior, 1.0, "fuera de la 3×3 no abriga nada")
 
     def test_para_trabajar_hace_falta_estar_en_el_nucleo(self):
-        """Dos curvas distintas: no se cocina «casi al lado» del fuego."""
+        """El calor de FABRICACIÓN conserva el núcleo escalonado: no se cocina «casi al lado»."""
         s, h = _mundo()
-        _fogata(s, h.x, h.y)
-        self.assertEqual(s.calor_disponible(h), 600.0)
-        h.x += s.celdas(6.0, minimo=1.0) + s.celdas(20.0) * 0.4
-        self.assertEqual(s.calor_disponible(h), 0.0, "para fabricar la caída es escalonada y corta")
-        self.assertLess(s.calor_de_estructuras(h), 1.0, "pero para abrigarse todavía sirve")
+        cx, cy = int(h.x), int(h.y)
+        _fogata(s, float(cx), float(cy))
+        h.x, h.y = float(cx), float(cy)
+        self.assertEqual(s.calor_disponible(h), 600.0, "en el centro, 600")
+        h.x, h.y = float(cx), float(cy + 1)
+        self.assertEqual(s.calor_disponible(h), 600.0, "ortogonal: d=1 ≤ núcleo, sigue dando 600")
+        h.x, h.y = float(cx + 1), float(cy + 1)
+        self.assertEqual(s.calor_disponible(h), 0.0, "esquina: d>1, para fabricar no hay nada")
+        self.assertLess(s.calor_de_estructuras(h), 1.0, "pero para abrigarse la esquina todavía sirve")
 
     def test_la_caida_es_un_dato_de_la_estructura(self):
         s, _ = _mundo()

@@ -28,15 +28,22 @@ es el mismo error que ya se pagó con el alcance de las armas.
 
 | para qué | función | cómo cae |
 |---|---|---|
-| **trabajar** (fabricar, fundir, cocinar) | `calor_disponible(h)` | sólo el núcleo. No se funde metal «casi al lado» de la fragua |
-| **abrigarse** (el frío) | `calor_de_estructuras(h)` | toda la caída: estar cerca ayuda un poco |
+| **trabajar** (fabricar, fundir, cocinar) | `calor_disponible(h)` | sólo el núcleo (`nucleo_m`), escalonado. No se funde metal «casi al lado» de la fragua |
+| **abrigarse** (el frío) | `calor_de_estructuras(h)` | zona térmica **3×3 de celdas** alrededor de la fogata (centro > ortogonal > esquina > nada) |
 
 Las dos salen de `_provisto_en(x, y, campo, trabajo)`, que toma el campo por parámetro. Por eso la fase 7
 (la electricidad) no necesitó un sistema nuevo: `energia_disponible` es la misma función con
 `campo="energia_W"`. Y por eso `requisitos_ok` recorre una tabla (`PROVISIONES`) en vez de tener un `if`
 por magnitud.
 
-El costo está acotado: la caída se calcula con la distancia que ya se mide, nunca con un barrido de celdas.
+**El calor de confort es una cuadrícula 3×3, no un radio.** La caída radial (`nucleo_m`/`radio_m`/`caida`)
+quedó sólo para fabricar y para las estructuras que no son fogatas. Para abrigarse, una fogata encendida
+calienta las nueve celdas de su alrededor con pesos fijos (`FUEGO_3X3_CENTRO=1,0`, `FUEGO_3X3_ORTOGONAL=0,66`,
+`FUEGO_3X3_ESQUINA=0,33`; helper `_aporte_fogata_3x3`): centro 600 °C, ortogonales 396 °C, esquinas 198 °C,
+fuera nada. Las fogatas apagadas (`hasta <= t`) no aportan y varias fogatas se combinan por **máximo**
+(nunca por suma). Se mide en celdas porque la cuadrícula es de celdas —el habitante se para en una celda—,
+no en metros; esto no contradice la regla de «nada en celdas» de las distancias sociales/de dibujo, que
+siguen en metros. El costo sigue acotado: nueve celdas por fogata, sin barrer el mapa.
 
 ---
 

@@ -39,10 +39,26 @@ from mundo_vivo.motor.simulacion import (
     Simulacion,
 )
 
+# Acciones que se desplazan hacia un destino: sólo para ellas tiene sentido mostrar
+# «(voy por {destino})» en el pensamiento. `rest`/`wait`/`esperar` (y cualquier otra que
+# no se mueva) omiten el destino aunque la propuesta traiga `parameters.target` (CE lo
+# manda igual en acciones que no lo usan; ver auditoría de coherencia).
+_ACCIONES_CON_DESTINO = frozenset({
+    "drink", "eat", "gather", "move_to", "explore",
+    "ir", "buscar", "juntar", "fabricar", "encender", "tomar_fuego",
+    "usar", "cocinar", "curar", "beber", "comer",
+})
+
 # --------------------------------------------------------------------- necesidades
+# Identificadores de necesidad del CONTRATO con el motor cognitivo. Son las mismas
+# claves que viajan en `Observation.needs` y en los `needs` del catálogo de capacidades:
+# un solo nombre por necesidad, para que una capacidad declare exactamente la necesidad
+# que este mundo informa. El cuerpo interno del habitante conserva sus propios atributos
+# (`h.energia`) y su `estado` persistido; esto es el vocabulario de la frontera.
 SED = "sed"
 HAMBRE = "hambre"
-ENERGIA = "energia"
+ENERGIA = "energy"
+REST = "rest"
 SALUD = "salud"
 CALOR = "calor"
 COMPANIA = "compania"
@@ -300,8 +316,13 @@ class CerebroCognitivo(Cerebro):
         )
         reg("curar_carne", {CRUDO_EN_MANO: True}, {COMIDA_EN_MANO: True}, 3.0, frozenset({HAMBRE}))
 
-        # --- energía y salud (siempre que la sed no esté a nivel de inanición)
-        reg("dormir", {PUEDE_DORMIR: True}, {NEED_SATISFIED: True}, 1.0, frozenset({ENERGIA, SALUD}))
+        # --- energía, descanso y salud (siempre que la sed no esté a nivel de inanición)
+        # `dormir` sirve a `energy` y a `rest` porque este mundo informa las dos con la
+        # misma medida del cuerpo (`h.energia`: el cansancio no es una barra aparte) y lo
+        # único que las repone es dormir. Si declarara sólo una, la otra quedaría informada
+        # y sin capacidad que la satisfaga, y su objetivo bloquearía la deliberación.
+        reg("dormir", {PUEDE_DORMIR: True}, {NEED_SATISFIED: True}, 1.0,
+            frozenset({ENERGIA, REST, SALUD}))
 
         # --- calor: hacer fuego, llevárselo, o acercarse al que ya hay.
         # Conseguir fuego NO satisface ninguna necesidad por sí mismo: es un medio. Lo que calienta
@@ -1629,7 +1650,11 @@ class CerebroCognitivo(Cerebro):
         }
         arranque = por_necesidad.get(objetivo, "Me puse a pensar")
         accion = por_accion.get(propuesta.action_type, propuesta.action_type)
-        cola = f" (voy por {destino})" if destino else ""
+        # El destino sólo se muestra si la acción realmente se desplaza hacia él. CE manda
+        # `target` también en `rest`/`wait` (p. ej. «me voy a acostar (voy por comida)»),
+        # que es contradictorio: esas acciones no van a ningún lado.
+        cola = (f" (voy por {destino})"
+                if destino and propuesta.action_type in _ACCIONES_CON_DESTINO else "")
         return f"{arranque}: {accion}{cola}."
 
     # ------------------------------------------------------------------ panel
