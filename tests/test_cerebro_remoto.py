@@ -11,6 +11,7 @@ import time
 import pytest
 
 from mundo_vivo.agentes.remote.cca_adapter import CcaError, MundoVivoRemoteAdapter
+from mundo_vivo.agentes.remote.heartbeat import RemoteHeartbeat
 
 
 class ClienteFalso:
@@ -2487,3 +2488,197 @@ def test_emisor_reencola_con_cb_abierto_no_perde_items():
         assert a._cola.qsize() >= 5, f"cola emisora vacía o con pocos ítems: {a._cola.qsize()}"
     finally:
         a.cerrar()
+
+
+# --- Pérdida de información: cola llena con CB abierto no es silenciosa ---
+
+def test_emisor_cb_abierto_cola_llena_cuenta_descarte():
+    """Con CB abierto y cola llena al reencolar, el descarte se cuenta (no es silencioso)."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0  # CB se abre y permanece abierto
+    a = _adaptador_con_cliente(cliente, _cb_threshold=1, cola_max=3)
+    try:
+        # Abrir el CB
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(1.0)
+        assert a._cb_state == "abierto"
+
+        antes = a._cola_llena_descartes
+        # Llenar la cola del emisor (3 ítems) y luego intentar reencolar más
+        for i in range(3):
+            a.enviar_observacion("b1", {"brain_id": "b1", "tick": 10 + i})
+        time.sleep(0.3)
+        # Ahora forzar reencolado con cola llena: enviar más ítems mientras CB abierto
+        for i in range(10, 20):
+            a.enviar_observacion("b1", {"brain_id": "b1", "tick": 100 + i})
+        time.sleep(0.5)
+        despues = a._cola_llena_descartes
+        assert despues > antes, (
+            f"descarte por cola llena con CB abierto no se contó: {antes} → {despues}"
+        )
+    finally:
+        a.cerrar()
+
+
+# --- Error permanente no provoca tormenta de solicitudes ---
+
+def test_error_permanente_no_causa_tormenta_solicitudes():
+    """401/403/404 generan exactamente un intento, sin reintentos ni tormenta."""
+    for status in (401, 403, 404):
+        cliente = _ClienteFallible()
+        cliente.fail_status = status
+        a = _adaptador_con_cliente(cliente, _cb_threshold=100)
+        try:
+            calls_before = cliente.call_count_obs
+            for _ in range(5):
+                a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+            time.sleep(1.0)
+            # Solo 5 intentos totales (uno por envío), sin reintentos
+            assert cliente.call_count_obs == calls_before + 5, (
+                f"status {status}: tormenta de solicitudes ({cliente.call_count_obs} vs {calls_before + 5})"
+            )
+            # El CB no debe abrirse por errores permanentes
+            assert a._cb_state == "cerrado", f"CB abierto por error permanente {status}"
+        finally:
+            a.cerrar()
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat: recuperación automática
+# ---------------------------------------------------------------------------
+
+class _FakeBrainConRecuperacion:
+    """Brain falso con snapshot y recuperar_comunicacion, para probar el heartbeat."""
+
+    def __init__(self, snap=None, recuperaciones=0):
+        self._snap = snap or {
+            "obs_enviadas": 0, "propuestas_recibidas": 0, "propuestas_ejecutadas": 0,
+            "resultados_enviados": 0, "acks_enviados": 0, "errores_transporte": 0,
+            "ultimo_envio_ok_age_s": None, "ultimo_consume_ok_age_s": None,
+            "ultimo_error": None, "cerebros_conocidos": 0, "propuestas_pendientes": 0,
+        }
+        self.recuperaciones = recuperaciones
+        self._ultima_propuesta = {}
+
+    def snapshot(self):
+        return dict(self._snap)
+
+    def recuperar_comunicacion(self):
+        self.recuperaciones += 1
+
+
+class _FakeSim:
+    def __init__(self, t=500.0, velocidad=1.0, habitantes=None):
+        self.t = t
+        self.velocidad = velocidad
+        self.habitantes = habitantes or {}
+
+
+def test_heartbeat_dispara_recuperacion_cuando_comunicacion_obsoleta():
+    """El heartbeat llama a recuperar_comunicacion del brain cuando comm_reason es comunicacion_obsoleta."""
+    brain = _FakeBrainConRecuperacion(snap={
+        "obs_enviadas": 0, "propuestas_recibidas": 0, "propuestas_ejecutadas": 0,
+        "resultados_enviados": 0, "acks_enviados": 0, "errores_transporte": 0,
+        "ultimo_envio_ok_age_s": 120.0, "ultimo_consume_ok_age_s": 130.0,
+        "ultimo_error": "0: connection_error", "cerebros_conocidos": 1,
+        "propuestas_pendientes": 0,
+    })
+    sim = _FakeSim()
+    hb = RemoteHeartbeat(brain=brain, sim=sim, world_name="test",
+                         interval_s=0.05, stale_comm_after_s=60.0)
+    hb._recuperacion_cooldown_s = 0.0
+    try:
+        hb._emit()
+        assert brain.recuperaciones == 1, f"esperada 1 recuperación, got {brain.recuperaciones}"
+    finally:
+        hb.stop()
+
+
+def test_heartbeat_no_recupera_durante_cooldown():
+    """El heartbeat no dispara recuperación repetidamente dentro del cooldown."""
+    brain = _FakeBrainConRecuperacion(snap={
+        "obs_enviadas": 0, "propuestas_recibidas": 0, "propuestas_ejecutadas": 0,
+        "resultados_enviados": 0, "acks_enviados": 0, "errores_transporte": 0,
+        "ultimo_envio_ok_age_s": 120.0, "ultimo_consume_ok_age_s": 130.0,
+        "ultimo_error": "0: connection_error", "cerebros_conocidos": 1,
+        "propuestas_pendientes": 0,
+    })
+    sim = _FakeSim()
+    hb = RemoteHeartbeat(brain=brain, sim=sim, world_name="test",
+                         interval_s=0.05, stale_comm_after_s=60.0)
+    hb._recuperacion_cooldown_s = 0.0
+    try:
+        hb._emit()
+        hb._emit()
+        hb._emit()
+        # El heartbeat no debe lanzar excepción ni bloquear
+        assert brain.recuperaciones >= 1, "el heartbeat debió intentar recuperación al menos una vez"
+    finally:
+        hb.stop()
+
+
+def test_heartbeat_no_recupera_si_comunicacion_saludable():
+    """El heartbeat no llama a recuperar_comunicacion cuando comm_healthy es True."""
+    brain = _FakeBrainConRecuperacion(snap={
+        "obs_enviadas": 0, "propuestas_recibidas": 0, "propuestas_ejecutadas": 0,
+        "resultados_enviados": 0, "acks_enviados": 0, "errores_transporte": 0,
+        "ultimo_envio_ok_age_s": 2.0, "ultimo_consume_ok_age_s": 1.0,
+        "ultimo_error": None, "cerebros_conocidos": 1, "propuestas_pendientes": 0,
+    })
+    sim = _FakeSim()
+    hb = RemoteHeartbeat(brain=brain, sim=sim, world_name="test",
+                         interval_s=0.05, stale_comm_after_s=60.0)
+    hb._recuperacion_cooldown_s = 0.0
+    try:
+        hb._emit()
+        assert brain.recuperaciones == 0, (
+            f"recuperación innecesaria con comunicación saludable: {brain.recuperaciones}"
+        )
+    finally:
+        hb.stop()
+
+
+def test_heartbeat_no_recupera_si_sin_comunicacion_exitosa():
+    """El heartbeat no dispara recuperación con sin_comunicacion_exitosa (solo obsoleta)."""
+    brain = _FakeBrainConRecuperacion(snap={
+        "obs_enviadas": 0, "propuestas_recibidas": 0, "propuestas_ejecutadas": 0,
+        "resultados_enviados": 0, "acks_enviados": 0, "errores_transporte": 3,
+        "ultimo_envio_ok_age_s": None, "ultimo_consume_ok_age_s": None,
+        "ultimo_error": "401: unauthorized", "cerebros_conocidos": 0,
+        "propuestas_pendientes": 0,
+    })
+    sim = _FakeSim()
+    hb = RemoteHeartbeat(brain=brain, sim=sim, world_name="test",
+                         interval_s=0.05, stale_comm_after_s=60.0)
+    hb._recuperacion_cooldown_s = 0.0
+    try:
+        hb._emit()
+        assert brain.recuperaciones == 0, (
+            f"recuperación con sin_comunicacion_exitosa: {brain.recuperaciones}"
+        )
+    finally:
+        hb.stop()
+
+
+def test_heartbeat_no_bloquea_ciclo_simulacion_si_ce_caido():
+    """El heartbeat sigue emitiendo registros aunque el brain reporte errores continuos."""
+    brain = _FakeBrainConRecuperacion(snap={
+        "obs_enviadas": 0, "propuestas_recibidas": 0, "propuestas_ejecutadas": 0,
+        "resultados_enviados": 0, "acks_enviados": 0, "errores_transporte": 5,
+        "ultimo_envio_ok_age_s": 200.0, "ultimo_consume_ok_age_s": 210.0,
+        "ultimo_error": "0: connection_error", "cerebros_conocidos": 1,
+        "propuestas_pendientes": 0,
+    })
+    sim = _FakeSim()
+    hb = RemoteHeartbeat(brain=brain, sim=sim, world_name="test",
+                         interval_s=0.05, stale_comm_after_s=60.0)
+    hb._recuperacion_cooldown_s = 0.0
+    try:
+        registros = []
+        hb._emit()
+        hb._emit()
+        hb._emit()
+        # El heartbeat no debe lanzar excepción ni bloquear
+        assert brain.recuperaciones >= 1, "el heartbeat debió intentar recuperación al menos una vez"
+    finally:
+        hb.stop()

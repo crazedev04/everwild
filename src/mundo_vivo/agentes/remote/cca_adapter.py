@@ -517,7 +517,10 @@ class MundoVivoRemoteAdapter:
                 try:
                     self._cola.put_nowait(item)
                 except queue.Full:
-                    pass
+                    # No hay espacio para reencolar: pérdida acotada y registrada.
+                    self.errores += 1
+                    self._cola_llena_descartes += 1
+                    self._ultimo_descarte_cola_llena = time.time()
                 if self._stop.wait(0.5):
                     return
                 continue
