@@ -35,6 +35,62 @@ class TestPersistencia(unittest.TestCase):
             self.assertTrue(np.array_equal(capas[n], original[n]), n)
         con.close()
 
+    def test_no_reescribe_los_blobs_que_no_cambiaron(self):
+        """Escalón 1 / S4: un guardado sin cambios no vuelve a escribir los mapas dinámicos.
+
+        `fuego`, `quemado`, `combustible`, `nieve` y `desgaste` son un byte por celda. En un
+        mundo de 3072² son ~9 MB crudos cada uno, y se recomprimían y reinsertaban en CADA
+        guardado (cada 10 s reales) aunque nada hubiera cambiado. Comprimir es barato (3,5 ms
+        por capa, medido); lo que se ahorra es el VOLUMEN DE ESCRITURA al WAL.
+        """
+        from mundo_vivo.persistencia import sim_io
+
+        ruta = mundo_io.crear_mundo(self.dir, 77, 64, 64, tam_celda_m=50)
+        con = db.abrir(ruta)
+        try:
+            sim_io.crear_habitantes_iniciales(con, 2)
+            mundo = sim_io.cargar_mundo(con)
+            sim = mundo.principal
+
+            def sellos():
+                pref = sim_io.clave_dim("", sim.dimension)
+                return {c: t for c, t in con.execute(
+                    "SELECT clave, actualizado_min FROM estado_dinamico WHERE clave LIKE ?",
+                    (pref + "%",))}
+
+            sim_io.guardar_simulacion(con, sim)
+            primero = sellos()
+            self.assertIn(sim_io.clave_dim("combustible", sim.dimension), primero)
+
+            # Mismo estado, reloj más adelante: no hay nada nuevo que escribir.
+            sim.t += 100.0
+            sim_io.guardar_simulacion(con, sim)
+            igual = sellos()
+            for clave in ("combustible", "nieve", "desgaste", "fuego"):
+                k = sim_io.clave_dim(clave, sim.dimension)
+                self.assertEqual(primero[k], igual[k],
+                                 "%s se reescribió sin haber cambiado" % clave)
+
+            # Cambia el desgaste de verdad: ese sí tiene que volver a escribirse.
+            sim.desgaste[3, 4] = 200
+            sim.t += 100.0
+            sim_io.guardar_simulacion(con, sim)
+            tras = sellos()
+            kd = sim_io.clave_dim("desgaste", sim.dimension)
+            self.assertGreater(tras[kd], igual[kd], "el desgaste cambiado no se guardó")
+            kc = sim_io.clave_dim("combustible", sim.dimension)
+            self.assertEqual(tras[kc], igual[kc], "el combustible no cambió y se reescribió")
+        finally:
+            con.close()
+
+        # Y lo guardado se recupera: la puerta no puede perder estado.
+        con = db.abrir(ruta)
+        try:
+            sim2 = sim_io.cargar_mundo(con).principal
+            self.assertEqual(int(sim2.desgaste[3, 4]), 200)
+        finally:
+            con.close()
+
     def test_no_sobrescribe_mundos(self):
         r1 = mundo_io.crear_mundo(self.dir, 5, 64, 64, tam_celda_m=50)
         r2 = mundo_io.crear_mundo(self.dir, 5, 64, 64, tam_celda_m=50)
