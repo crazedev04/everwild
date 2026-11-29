@@ -12,7 +12,7 @@ except Exception:  # httpx no instalado
     HAY_CLIENTE = False
 
 from mundo_vivo.api.servidor import crear_app
-from mundo_vivo.motor.generador import generar_mundo
+from mundo_vivo.generador import generar_mundo
 
 from .ayuda import crear_mundo_api
 

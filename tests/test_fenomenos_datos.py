@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mundo_vivo.motor.generador import generar_mundo
+from mundo_vivo.generador import generar_mundo
 from mundo_vivo.motor.simulacion import HabitanteSim, Simulacion
 from mundo_vivo.persistencia import db, mundo_io, sim_io
 

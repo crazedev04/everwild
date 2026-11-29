@@ -6,7 +6,7 @@ from mundo_vivo.motor import biomas as B
 from mundo_vivo.motor import reloj
 from mundo_vivo.motor.fenomenos import camino_de_caida
 from mundo_vivo.motor.fuego import Fuego
-from mundo_vivo.motor.generador import generar_mundo
+from mundo_vivo.generador import generar_mundo
 from mundo_vivo.motor.navegacion import Terreno
 from mundo_vivo.motor.simulacion import HabitanteSim, Simulacion
 
