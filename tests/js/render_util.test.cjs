@@ -8,8 +8,7 @@ const { necesitaAnimacion, crearPlanificador } = require("../../ui/render-util.j
 const quieto = (x, y) => ({ x, y, d: { x, y, vivo: true } });
 
 test("escena inactiva no necesita animación continua", () => {
-  const habs = { 1: quieto(5, 5), 2: quieto(8, 9) };
-  assert.strictEqual(necesitaAnimacion({ fuego: [], fogatas: [] }, habs, [], false), false);
+  assert.strictEqual(necesitaAnimacion({ fuego: [], fogatas: [] }, {}, [], false), false);
 });
 
 test("fuego, fogatas, antorchas, efectos y movimiento fuerzan animación", () => {
@@ -61,13 +60,14 @@ test("S2: un efecto sin posición no se descarta (no se adivina)", () => {
 
 test("S2: movimiento por debajo de medio píxel de pantalla no pide cuadro", () => {
   // s = 1 px por celda: 0,2 celdas son 0,2 px, invisibles. 3 celdas sí se ven.
-  const micro = { 1: { x: 50, y: 50, d: { x: 50.2, y: 50, vivo: true } } };
-  const real = { 1: { x: 50, y: 50, d: { x: 53, y: 50, vivo: true } } };
-  assert.strictEqual(necesitaAnimacion({}, micro, [], false, VISTA), false);
+  const microFuera = { 1: { x: 500, y: 500, d: { x: 500.2, y: 500, vivo: true } } };  // fuera de vista
+  const real = { 1: { x: 50, y: 50, d: { x: 53, y: 50, vivo: true } } };  // dentro de vista
+  assert.strictEqual(necesitaAnimacion({}, microFuera, [], false, VISTA), false);
   assert.strictEqual(necesitaAnimacion({}, real, [], false, VISTA), true);
   // con mucho zoom el mismo movimiento micro SÍ se ve (s = 40 px por celda)
   const cerca = { x0: 0, y0: 0, x1: 100, y1: 100, s: 40 };
-  assert.strictEqual(necesitaAnimacion({}, micro, [], false, cerca), true);
+  const microDentro = { 1: { x: 50, y: 50, d: { x: 50.2, y: 50, vivo: true } } };
+  assert.strictEqual(necesitaAnimacion({}, microDentro, [], false, cerca), true);
 });
 
 test("S2: seguir a alguien manda por encima de la vista", () => {

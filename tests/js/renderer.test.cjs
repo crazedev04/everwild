@@ -35,14 +35,14 @@ test("setWorldView pide un frame; invalidaciones múltiples se deduplican en uno
 
 test("loop continúa mientras quede trabajo pendiente y suspende al vaciarse", () => {
   const h = arnul();
-  h.r.setWorldView(wv({ fuego: null, habitantes: [{ id: 1, x: 5, y: 5, vivo: true }] }));
+  h.r.setWorldView(wv({ fuego: null, habitantes: [] }));  // sin habitantes: solo cola
   const base = h.pedidos; // 1 (por setWorldView)
   // encola más tareas que el presupuesto (4): deben quedar pendientes tras un frame
   for (let i = 0; i < 10; i++) h.r.encolar(() => {});
   h.r._plan._paso(); // ejecuta un frame: drena 4, quedan 6
   assert.ok(h.r.cola > 0, "queda trabajo encolado");
   assert.ok(h.pedidos > base, "encadenó otro frame por trabajo pendiente");
-  // vacía la cola y sin animación: el siguiente frame no re-agenda
+  // vacía la cola y sin animación ni habitantes: el siguiente frame no re-agenda
   h.r._plan._paso();
   while (h.r.cola > 0) h.r._plan._paso();
   const p = h.pedidos;

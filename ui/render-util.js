@@ -45,8 +45,7 @@
       var o = habs[k];
       if (!o || !o.d) continue;
       if (!dentro(o.x, o.y)) continue;
-      if (o.d.vivo && o.d.antorcha) return true;            // llama de la antorcha titila
-      if (Math.abs(o.x - o.d.x) > umbral || Math.abs(o.y - o.d.y) > umbral) return true; // aún moviéndose
+      return true;  // cualquier habitante visible mantiene el render continuo a 60 Hz
     }
     return false;
   }
