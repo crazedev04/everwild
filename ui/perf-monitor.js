@@ -24,6 +24,7 @@
   var tickIntervals = [];         // intervalos reales entre estados
 
   var _dibujarOrig, _enviarOrig, _onmessageOrig;
+  var _dibujarOriginal, _enviarOriginal;  // originales antes del primer envoltorio (para _reset)
   var _ultimoWs = null;           // último objeto ws envelopado (detecta reconexión)
 
   function ahora() { return performance.now(); }
@@ -50,6 +51,7 @@
   function instalarHooks() {
     var base = root.App && root.App.parte ? root.App.parte("terreno") : null;
     if (base && base.dibujar && !_dibujarOrig) {
+      if (_dibujarOriginal === undefined) _dibujarOriginal = base.dibujar;
       _dibujarOrig = base.dibujar;
       base.dibujar = function () {
         var t0 = ahora();
@@ -65,11 +67,12 @@
 
     var vivo = root.App && root.App.parte ? root.App.parte("vivo") : null;
     if (vivo && vivo.enviar && !_enviarOrig) {
+      if (_enviarOriginal === undefined) _enviarOriginal = vivo.enviar;
       _enviarOrig = vivo.enviar;
       vivo.enviar = function (o) {
         var s = JSON.stringify(o);
         if (midiendo) { wsOut++; wsBytesOut += s.length; }
-        return _enviarOrig.call(vivo, o);
+        return _enviarOrig.call(this, o);
       };
     }
   }
@@ -277,5 +280,60 @@
     else init();
   }
 
-  root.PerfMonitor = { toggle: toggle, mostrar: mostrar, ocultar: ocultar, resetear: resetear, exportar: exportar };
+  // ---------- acceso para pruebas (no cambia el comportamiento de producción) ----------
+  function _estadoInterno() {
+    return {
+      midiendo,
+      activoUI,
+      wsIn,
+      wsOut,
+      wsBytesIn,
+      wsBytesOut,
+      frames: frames.length,
+      renderTimes: renderTimes.length,
+      tickTimes: tickTimes.length,
+      tickIntervals: tickIntervals.length,
+    };
+  }
+
+  function _resetInternos() {
+    // Restaurar funciones originales si fueron envueltas, para no dejar wrappers rotos
+    if (_dibujarOriginal !== undefined) {
+      var base = root.App && root.App.parte ? root.App.parte("terreno") : null;
+      if (base && base.dibujar) base.dibujar = _dibujarOriginal;
+      _dibujarOriginal = undefined;
+    }
+    if (_enviarOriginal !== undefined) {
+      var vivo = root.App && root.App.parte ? root.App.parte("vivo") : null;
+      if (vivo && vivo.enviar) vivo.enviar = _enviarOriginal;
+      _enviarOriginal = undefined;
+    }
+    _dibujarOrig = null;
+    _enviarOrig = null;
+    _onmessageOrig = null;
+    _ultimoWs = null;
+    frames = [];
+    renderTimes = [];
+    wsIn = 0;
+    wsOut = 0;
+    wsBytesIn = 0;
+    wsBytesOut = 0;
+    tickTimes = [];
+    tickIntervals = [];
+    activoUI = false;
+  }
+
+  root.PerfMonitor = {
+    toggle: toggle,
+    mostrar: mostrar,
+    ocultar: ocultar,
+    resetear: resetear,
+    exportar: exportar,
+    _test: {
+      instalarHooks,
+      instalarWsHook,
+      _estado: _estadoInterno,
+      _reset: _resetInternos,
+    },
+  };
 })(typeof window !== "undefined" ? window : globalThis);
