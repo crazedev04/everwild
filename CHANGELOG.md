@@ -3,7 +3,21 @@
 ## Sin publicar — Monitor de rendimiento de desarrollo (F3)
 
 ### Nuevo
-- **Monitor de rendimiento del visor**: overlay activable/desactivable con `F3` que muestra FPS, frame time del último frame y p95/p99, tiempo de render de `dibujar()`, intervalo de ticks (tiempo real entre mensajes `estado`), mensajes WebSocket entrantes/salientes y bytes, zoom, resolución del canvas y DPR, y conteo de elementos (habitantes) visibles dentro del viewport. Incluye gráfico temporal de FPS de los últimos 60 s (canvas 2D), botón de reinicio y exportación de métricas a JSON. Hooks no invasivos sobre `base().dibujar`, `vivo.enviar` y `vivo.ws.onmessage`; mide continuamente con `performance.now()` y buffers circulares (overhead despreciable), y la UI solo consume cuando está visible. `ui/perf-monitor.js`, cargado desde `ui/index.html`.
+- **Monitor de rendimiento del visor**: overlay activable/desactivable con `F3` que muestra FPS, frame time del último frame y p95/p99, tiempo de render de `dibujar()`, intervalo de ticks (tiempo real entre mensajes `estado`), mensajes WebSocket entrantes/salientes y bytes, zoom, resolución del canvas y DPR, y conteo de elementos (habitantes) visibles dentro del viewport. Incluye gráfico temporal de FPS de los últimos 60 s (canvas 2D), botón de reinicio y exportación de métricas a JSON. Hooks no invasivos sobre `base().dibujar`, `vivo.enviar` y `vivo.ws.onmessage`; mide continuamente con `performance.now()` y buffers circulares, y la UI solo consume cuando está visible. `ui/perf-monitor.js`, cargado desde `ui/index.html`.
+
+### Medición de overhead (verificada con Playwright, mundo `kut` 1024², 10 s)
+- **rAF**: 601 callbacks en 10 s tanto con como sin monitor (techo de vsync a 60 Hz, sin variación).
+- **`dibujar()` por llamada**: media de 8 rondas × 500 llamadas. CON monitor: **1,9445 ± 0,1212 ms** (rango 1,73–2,15 ms). SIN monitor: **1,8792 ± 0,0847 ms** (rango 1,75–2,02 ms). Overhead: **+0,0653 ms (3,5 %) por llamada**, dentro del ruido de medición (desv. estándar ~100 µs; rangos se solapan). No se puede afirmar overhead despreciable ni significativo con este método.
+
+### Arreglado
+- **`vivo.enviar` no preservaba `this` del llamador.** El wrapper forzaba `this = vivo` al reenviar a la original (`_enviarOrig.call(vivo, o)`). Ahora usa `this` del llamador (`_enviarOrig.call(this, o)`), consistente con `base.dibujar` (que ya usaba `.apply(this, arguments)`).
+- **Acceso de prueba `_test`**: `PerfMonitor._test` expone `instalarHooks`, `instalarWsHook`, `_estado` y `_reset` para probar los hooks reales sin duplicar lógica de producción.
+
+### Pruebas
+- **`tests/js/perf-monitor.test.cjs`**: 7 pruebas unitarias (API pública, buffer circular, percentiles, resetear).
+- **`tests/e2e/perf-monitor-hooks.mjs`**: 17 pruebas de integración con Playwright contra hooks reales: preservación de `arguments`/`this`/retorno en `base.dibujar` y `vivo.enviar`, propagación de errores, reconexión WS sin wrappers duplicados, recolección con overlay oculto.
+- Las 145 pruebas existentes de `node --test tests/js/*.test.cjs` siguen pasando.
+
 
 ## Sin publicar — Escalón 1 del estudio de rendimiento
 
