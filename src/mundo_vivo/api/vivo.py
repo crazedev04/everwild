@@ -178,6 +178,16 @@ class Ejecutor:
         e["cielo"] = self.sim.cielo
         if pesado:
             e["vitales"] = self._vitales_sucios()
+            e["cerebro"] = self._estado_cerebro()
+        return e
+
+    def _estado_cerebro(self) -> dict:
+        """El bloque del panel de cognición. Se recalcula una vez por segundo, así que viaja
+        una vez por segundo: estaba fuera del `if pesado` del bucle y se transmitía en los diez
+        cuadros. El visor mergea y `estadoCerebro` ignora un bloque ausente (`ui/vivo.js`)."""
+        e = dict(self.cerebro.estado(self.sim))
+        e["tope"] = round(self.tope_pensando(), 1)
+        e["atencion"] = self.sim.resumen_atencion()
         return e
 
     def _vitales_sucios(self) -> list:
@@ -384,7 +394,6 @@ class Ejecutor:
         ult_estado = 0.0
         ult_pesado = 0.0
         pendiente = 0.0
-        cerebro_estado = {}
         t_prev = time.monotonic()
         try:
             while True:
@@ -421,11 +430,6 @@ class Ejecutor:
                     est["tipo"] = "estado"
                     est["velocidad"] = self.velocidad
                     est["velocidad_real"] = round(self.velocidad_real, 1)
-                    if pesado:
-                        cerebro_estado = dict(self.cerebro.estado(self.sim))
-                        cerebro_estado["tope"] = round(self.tope_pensando(), 1)
-                        cerebro_estado["atencion"] = self.sim.resumen_atencion()
-                    est["cerebro"] = cerebro_estado
                     self._difundir(est)
                 if ahora - self._ultimo_guardado >= GUARDAR_CADA_S:
                     self.guardar()
