@@ -593,7 +593,13 @@ def tabla_clima(reg=None):
                 filas.append((int(c["prioridad"]), int(num), c["rangos"]))
             for extra in d.get("clasificacion_extra") or []:
                 filas.append((int(extra["prioridad"]), int(num), extra["rangos"]))
-        filas.sort(key=lambda f: f[0])
+        # Orden TOTAL: por prioridad y, a igual prioridad, por id_numerico. Con la clave sólo
+        # en la prioridad el sort es estable, así que dos biomas que empatan quedaban ordenados
+        # por el orden de descubrimiento de archivos del registro: agregar o renombrar un JSON
+        # de bioma podía cambiar la clasificación en silencio, sin mover `VERSION_GENERADOR`.
+        # Las filas de un MISMO bioma (clasificacion + clasificacion_extra) conservan su orden
+        # de declaración, porque el sort sigue siendo estable.
+        filas.sort(key=lambda f: (f[0], f[1]))
         _CLIMA_CACHE = filas
     return _CLIMA_CACHE
 
