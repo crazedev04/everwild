@@ -12,6 +12,17 @@ Orden de generación:
   4. Precipitación (viento húmedo que descarga lluvia contra las montañas)
   5. Hidrología (ríos, lagos, cascadas) con "priority-flood"
   6. Humedad final y biomas (temperatura x humedad x altura)
+
+Historial de versiones (sólo lo que cambia el mapa):
+  1.2.0  Las CAVERNAS cambian para una misma semilla. La roca inicial del autómata celular se
+         sembraba con `np.random.default_rng`, el último uso del generador de bits de numpy en
+         todo el generador y justo lo que `motor/ruido.py` evita a propósito: una actualización
+         de numpy podía cambiar una caverna sin que nadie tocara el código. Ahora la siembra sale
+         de `derivar_semilla` (identificador estable de subsistema) + `ruido_blanco` (hash por
+         celda), y el relieve de la caverna usa el mismo contrato en vez de un `s ^ 0x5EEDCA7E` a
+         mano. El generador CONTINENTAL no cambia: misma semilla, mismo mapa que en 1.1.0
+         (verificado con `hash_capas` de la semilla 42 a 128x128).
+         Los mundos y las cavernas ya guardados NO cambian: se guarda el resultado, no la receta.
 """
 from __future__ import annotations
 
@@ -21,9 +32,15 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 from ..motor import biomas as B
-from ..motor.ruido import fbm, suavizar
+from ..motor.ruido import fbm, ruido_blanco, suavizar
+from ..motor.semilla import derivar_semilla
 
-VERSION_GENERADOR = "1.1.0"
+VERSION_GENERADOR = "1.2.0"
+
+# Identificadores estables de subsistema para `derivar_semilla`. Son CONTRATO: cambiarlos cambia
+# el mapa que sale de una misma semilla, así que mover uno obliga a subir VERSION_GENERADOR.
+_SEMILLA_ROCA = "generador.cavernas.roca"
+_SEMILLA_RELIEVE = "generador.cavernas.relieve"
 ALTURA_MAX_M = 3000.0
 PROFUNDIDAD_MAX_M = 3000.0
 ESCALA_REF_M = 50.0   # resolución histórica: las constantes escritas en celdas valen a 50 m/celda
@@ -480,9 +497,16 @@ def _generar_cavernas(s: int, ancho: int, alto: int, tam_celda_m: float, P: dict
     No hay sol, ni estaciones, ni mar: hay roca, huecos conectados, agua estancada en lo más hondo y
     hongales donde hay humedad. Los umbrales son todos del preset, así que otra caverna (más cerrada, más
     húmeda, más honda) es sólo JSON."""
-    rng = np.random.default_rng(s)
+    # La siembra sale del hash posicional, no de numpy: `motor/ruido.py` evita a propósito el
+    # generador de bits de numpy para que una actualización de la librería no cambie un mapa.
+    # Acá quedaba el último `np.random.default_rng` del generador. La semilla se deriva con el
+    # contrato compartido (`derivar_semilla`, identificador estable de subsistema), así que no
+    # depende de estado global ni del orden en que se pidan otros streams.
+    raiz = int(s) & 0xFFFFFFFFFFFFFFFF
     paso(0.05, "Cavando la roca")
-    roca = rng.random((alto, ancho)) < float(P.get("densidad_roca", 0.46))
+    xs = np.arange(ancho, dtype=np.int64)[None, :]          # difundidos: no se materializan las rejillas
+    ys = np.arange(alto, dtype=np.int64)[:, None]
+    roca = ruido_blanco(xs, ys, derivar_semilla(raiz, _SEMILLA_ROCA)) < float(P.get("densidad_roca", 0.46))
     roca[0, :] = roca[-1, :] = roca[:, 0] = roca[:, -1] = True
     for _ in range(int(P.get("pasadas", 5))):
         vecinos = np.zeros((alto, ancho), dtype=np.int16)
@@ -501,7 +525,7 @@ def _generar_cavernas(s: int, ancho: int, alto: int, tam_celda_m: float, P: dict
 
     paso(0.60, "Midiendo la hondura")
     X, Y = np.meshgrid(np.arange(ancho, dtype=np.float64), np.arange(alto, dtype=np.float64))
-    relieve = fbm(X, Y, celdas_f(2400.0, tam_celda_m), 4, s ^ 0x5EEDCA7E)
+    relieve = fbm(X, Y, celdas_f(2400.0, tam_celda_m), 4, derivar_semilla(raiz, _SEMILLA_RELIEVE))
     elev = float(P.get("profundidad_m", -400.0)) + float(P.get("relieve_m", 70.0)) * (relieve - 0.5) * 2.0
 
     agua = np.zeros((alto, ancho), dtype=np.uint8)

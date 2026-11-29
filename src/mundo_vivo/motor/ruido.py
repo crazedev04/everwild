@@ -24,6 +24,19 @@ def _hash2(ix: np.ndarray, iy: np.ndarray, semilla: int) -> np.ndarray:
     return h.astype(np.float64) / 4294967295.0
 
 
+def ruido_blanco(ix: np.ndarray, iy: np.ndarray, semilla: int) -> np.ndarray:
+    """Ruido BLANCO en [0, 1] por celda entera: cada celda es independiente de sus vecinas.
+
+    Es `_hash2` con nombre público. Lo usa quien necesita una siembra por celda sin correlación
+    espacial —un autómata celular, por ejemplo—, donde `ruido_valor` no sirve porque es suave y
+    daría manchas en vez de grano.
+
+    `ix`/`iy` pueden venir difundidos (`np.arange(w)[None, :]` y `np.arange(h)[:, None]`), y el
+    resultado sale con la forma combinada sin materializar las dos rejillas enteras.
+    """
+    return _hash2(ix, iy, semilla)
+
+
 def ruido_valor(xs: np.ndarray, ys: np.ndarray, semilla: int) -> np.ndarray:
     """Ruido de valor suave en [0, 1] evaluado en coordenadas reales xs, ys."""
     x0 = np.floor(xs)
