@@ -3180,3 +3180,244 @@ def test_politica_no_altera_orden_ni_identificadores_de_mensajes_en_cola():
             a.cerrar()
         except Exception:  # noqa: BLE001
             pass
+
+
+# ------------------------------------------------------------------ E2: pruebas de concurrencia determinista (política de desbordamiento)
+
+def _llamar_encolar_con_barrera(a: MundoVivoRemoteAdapter, tipo: str,
+                                brain_id: str, seq_base: int, barrier,
+                                resultados: list, errores: list,
+                                prop_base: int) -> None:
+    """Helper para pruebas de concurrencia: espera en barrera y llama a _encolar."""
+    barrier.wait()
+    try:
+        if tipo == "res":
+            a.enviar_resultado(
+                brain_id,
+                {"proposal_id": f"p{prop_base}", "status": "accepted"},
+                proposal_id=f"p{prop_base}",
+            )
+        else:
+            a.enviar_observacion(brain_id, {"tick": prop_base})
+        resultados.append(True)
+    except Exception as exc:  # noqa: BLE001 - capturar cualquier excepción de concurrencia
+        errores.append(str(exc))
+
+
+def test_concurrencia_resultado_desplaza_obs_sin_excepciones():
+    """Carrera corregida: múltiples hilos con `res` simultáneos, cola llena con obs+res.
+
+    Verifica que no hay excepciones, no hay duplicados de `client_seq`,
+    no hay corrupción de cola, y los resultados se preservan sobre las obs.
+    """
+    import threading
+
+    cliente = ClienteFalso()
+    # Sin start(): no hay hilo emisor drenando la cola durante la fase concurrente,
+    # así que la política de desbordamiento de _encolar se dispara determinísticamente.
+    a = MundoVivoRemoteAdapter("http://x", client_id="w", cliente=cliente, cola_max=4)
+    try:
+        # Cola llena: obs(1), obs(2), res(3), obs(4).
+        a.enviar_observacion("b1", {"tick": 1})
+        a.enviar_observacion("b1", {"tick": 2})
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_observacion("b1", {"tick": 4})
+        items = _cola_items(a)
+        assert len(items) == 4
+
+        # 4 hilos concurrentes con `res`, sincronizados en barrera.
+        n_hilos = 4
+        barrier = threading.Barrier(n_hilos)
+        hilos_resultados: list = []
+        hilos_errores: list = []
+        hilos = []
+        for i in range(n_hilos):
+            t = threading.Thread(
+                target=_llamar_encolar_con_barrera,
+                args=(a, "res", "b1", 100 + i, barrier, hilos_resultados, hilos_errores, 100 + i),
+            )
+            hilos.append(t)
+
+        for t in hilos:
+            t.start()
+        for t in hilos:
+            t.join()
+
+        # No debe haber excepciones.
+        assert hilos_errores == [], f"excepciones en concurrencia: {hilos_errores}"
+        # Todos los hilos completaron su _encolar.
+        assert len(hilos_resultados) == n_hilos
+
+        # La cola debe seguir teniendo capacidad máxima (no se sobrecargó).
+        items = _cola_items(a)
+        assert len(items) <= a._cola.maxsize
+
+        # Los `client_seq` en cola son únicos (sin duplicados por carrera).
+        seqs = [it[2] for it in items]
+        assert len(seqs) == len(set(seqs)), f"client_seq duplicados: {seqs}"
+
+        # No hay `res` perdido silenciosamente: los que entraron están en cola.
+        res_en_cola = [it for it in items if it[0] == "res"]
+        assert len(res_en_cola) >= 1, "al menos un resultado debe permanecer en cola"
+
+        # Métricas consistentes: descartes de obs contabilizados.
+        snap = a.snapshot()
+        assert snap["cola_llena_descartes_obs"] >= 1
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_concurrencia_cola_solo_resultados_rechazo_explicito():
+    """Cola llena solo de `res`: múltiples hilos concurrentes, todos rechazados explícitamente."""
+    import threading
+
+    cliente = ClienteFalso()
+    # Sin start(): no hay hilo emisor drenando la cola durante la fase concurrente.
+    a = MundoVivoRemoteAdapter("http://x", client_id="w", cliente=cliente, cola_max=2)
+    try:
+        # Cola llena solo de res.
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_resultado("b1", {"proposal_id": "p2", "status": "accepted"}, proposal_id="p2")
+        items_before = _cola_items(a)
+        assert len(items_before) == 2
+        assert all(it[0] == "res" for it in items_before)
+
+        # 3 hilos concurrentes con `res`: todos deben ser rechazados.
+        n_hilos = 3
+        barrier = threading.Barrier(n_hilos)
+        hilos_resultados: list = []
+        hilos_errores: list = []
+        hilos = []
+        for i in range(n_hilos):
+            t = threading.Thread(
+                target=_llamar_encolar_con_barrera,
+                args=(a, "res", "b1", 200 + i, barrier, hilos_resultados, hilos_errores, 200 + i),
+            )
+            hilos.append(t)
+
+        for t in hilos:
+            t.start()
+        for t in hilos:
+            t.join()
+
+        assert hilos_errores == [], f"excepciones en concurrencia: {hilos_errores}"
+        assert len(hilos_resultados) == n_hilos
+
+        # La cola no cambió: sigue con los mismos 2 res originales.
+        items_after = _cola_items(a)
+        assert len(items_after) == 2
+        assert [it[2] for it in items_after] == [1, 2]
+
+        # Métrica de rechazo de res contabilizada.
+        assert a._cola_llena_descartes_res == n_hilos
+        assert a._ultimo_error is not None
+        assert "cola_llena_solo_resultados" in a._ultimo_error
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_concurrencia_obs_no_desplaza_res():
+    """Múltiples hilos con `obs` simultáneos, cola llena con res: los res no se descartan."""
+    import threading
+
+    cliente = ClienteFalso()
+    # Sin start(): no hay hilo emisor drenando la cola durante la fase concurrente.
+    a = MundoVivoRemoteAdapter("http://x", client_id="w", cliente=cliente, cola_max=3)
+    try:
+        # Cola: res(1), obs(2), obs(3).
+        a.enviar_resultado("b1", {"proposal_id": "p1", "status": "accepted"}, proposal_id="p1")
+        a.enviar_observacion("b1", {"tick": 2})
+        a.enviar_observacion("b1", {"tick": 3})
+        items_before = _cola_items(a)
+        assert len(items_before) == 3
+        assert items_before[0][0] == "res"
+
+        # 2 hilos concurrentes con `obs`: deben desplazar obs, no res.
+        n_hilos = 2
+        barrier = threading.Barrier(n_hilos)
+        hilos_resultados: list = []
+        hilos_errores: list = []
+        hilos = []
+        for i in range(n_hilos):
+            t = threading.Thread(
+                target=_llamar_encolar_con_barrera,
+                args=(a, "obs", "b1", 300 + i, barrier, hilos_resultados, hilos_errores, 300 + i),
+            )
+            hilos.append(t)
+
+        for t in hilos:
+            t.start()
+        for t in hilos:
+            t.join()
+
+        assert hilos_errores == [], f"excepciones en concurrencia: {hilos_errores}"
+        assert len(hilos_resultados) == n_hilos
+
+        items_after = _cola_items(a)
+        assert len(items_after) == 3
+        # El res original se conserva.
+        res_items = [it for it in items_after if it[0] == "res"]
+        assert len(res_items) == 1
+        assert res_items[0][2] == 1  # client_seq original del res
+        # Las obs nuevas reemplazaron a las viejas.
+        obs_items = [it for it in items_after if it[0] == "obs"]
+        assert len(obs_items) == 2
+        obs_seqs = [it[2] for it in obs_items]
+        assert set(obs_seqs) == {4, 5}  # client_seq real del _siguiente_seq
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_concurrencia_no_duplica_client_seq():
+    """Bajo concurrencia intensa, los `client_seq` en cola nunca se duplican."""
+    import threading
+
+    cliente = ClienteFalso()
+    # Sin start(): no hay hilo emisor drenando la cola durante la fase concurrente.
+    a = MundoVivoRemoteAdapter("http://x", client_id="w", cliente=cliente, cola_max=5)
+    try:
+        # Llenar parcialmente para forzar desbordamiento rápido.
+        a.enviar_observacion("b1", {"tick": 1})
+        a.enviar_observacion("b1", {"tick": 2})
+        a.enviar_observacion("b1", {"tick": 3})
+        a.enviar_observacion("b1", {"tick": 4})
+        a.enviar_observacion("b1", {"tick": 5})
+
+        n_hilos = 10
+        barrier = threading.Barrier(n_hilos)
+        hilos_resultados: list = []
+        hilos_errores: list = []
+        hilos = []
+        for i in range(n_hilos):
+            t = threading.Thread(
+                target=_llamar_encolar_con_barrera,
+                args=(a, "res", "b1", 500 + i, barrier, hilos_resultados, hilos_errores, 500 + i),
+            )
+            hilos.append(t)
+
+        for t in hilos:
+            t.start()
+        for t in hilos:
+            t.join()
+
+        assert hilos_errores == [], f"excepciones en concurrencia: {hilos_errores}"
+        assert len(hilos_resultados) == n_hilos
+
+        items = _cola_items(a)
+        seqs = [it[2] for it in items]
+        assert len(seqs) == len(set(seqs)), f"client_seq duplicados bajo concurrencia: {seqs}"
+        assert len(items) <= a._cola.maxsize
+    finally:
+        try:
+            a.cerrar()
+        except Exception:  # noqa: BLE001
+            pass
