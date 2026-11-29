@@ -1,5 +1,95 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Escalón 1 del estudio de rendimiento
+
+Primer escalón de `docs/ESTUDIO_ARQUITECTURA_RENDIMIENTO.md`: lo que cuesta poco y se nota mucho.
+Ningún cambio toca la arquitectura modular, el contrato del visor ni el determinismo del mundo.
+
+### Arreglado
+- **El visor dibujaba 60 cuadros por segundo para siempre.** `necesitaAnimacion` devolvía `true`
+  si existía **una sola fogata en todo el mundo**, sin mirar visibilidad ni zoom, así que el
+  planificador bajo demanda encadenaba cuadros indefinidamente: con la cámara quieta, de día y
+  mirando una esquina vacía, la escena completa se rerasterizaba 60 veces por segundo. Ahora el
+  predicado recibe el rectángulo visible (ya expandido por el llamador, que es el único que
+  conoce `tam_celda_m` y los radios en metros) y sólo cuenta lo que cae adentro. El movimiento
+  suavizado se mide en píxeles de pantalla: por debajo de medio píxel no se encadena cuadro. Sin
+  el dato de vista el comportamiento es el de antes, así que las dos rutas de dibujo siguen
+  valiendo. `ui/render-util.js`, `ui/vivo.js`, `ui/render/renderer.js`.
+- **La capa de noche se dimensionaba en celdas del mundo, no en píxeles de pantalla.** `vis` está
+  acotado al mapa y no al viewport, así que en un mundo de 3072² a zoom bajo el canvas oscuro era
+  de 3072×3072 (36,0 MB) y se limpiaba y rellenaba en **cada cuadro**. Medido con un arnés de
+  lienzos falsos y un viewport de 1920×1080: **36,0 MB → 2,25 MB a z=0,25 (16× menos)**, igual a
+  z=1, y a z=40 pasa de 48×27 estirado 40× a 1920×1080 nítido (ahí cuesta más: se paga resolución
+  real en lugar de un blit borroso). El techo ahora es el tamaño de la pantalla, pase lo que pase
+  con el mapa. El blit quedó 1:1 y sin suavizado. `ui/render/escena.js`.
+- **El bloque `cerebro` se recalculaba a 1 Hz y se transmitía a 10 Hz.** `est["cerebro"]` estaba
+  fuera del `if pesado:` del bucle. Pasó a `_estado_liviano`, junto a `vitales`, que ya tenía esa
+  puerta. Medido en un mundo de 192² con 4 habitantes: **659 B × 9 cuadros de más por segundo =
+  5.931 B/s, el 9,1 % del flujo de estado**. El visor mergea y `estadoCerebro` ignora un bloque
+  ausente, así que la pantalla no pierde nada. `api/vivo.py`.
+- **Los mapas dinámicos se reescribían enteros en cada guardado aunque nada hubiera cambiado.**
+  `fuego`, `quemado`, `combustible`, `nieve` y `desgaste` son un byte por celda: en un mundo de
+  3072² son ~1,7 MB al WAL cada 10 segundos reales, ~600 MB por hora de reloj. Ahora se compara
+  el blob **ya comprimido** contra el último escrito y se saltea el que no cambió. Medido: **90 →
+  35 filas en 5 guardados inactivos** (se saltean las 11 de `estado_dinamico`). La puerta se
+  compara contra lo comprimido y no contra un hash de los bytes crudos porque, medido, comprimir
+  una capa de 9 MB con zlib nivel 1 cuesta **3,5 ms** y hashearla con blake2b cuesta **12,3 ms**:
+  comprimir ya era barato, lo que sobraba era la escritura. El caché se actualiza **después** de
+  que cierra la transacción, para que un rollback no deje por guardado algo que nunca llegó al
+  disco. `persistencia/sim_io.py`.
+- **El orden de la tabla de clima dependía del orden de descubrimiento de archivos.**
+  `filas.sort(key=prioridad)` es estable, así que dos biomas que empatan en prioridad quedaban
+  ordenados por el orden del registro: agregar o renombrar un JSON de bioma podía cambiar la
+  clasificación en silencio, sin mover `VERSION_GENERADOR`. Ahora el orden es total (prioridad,
+  `id_numerico`). Hoy ningún bioma empata, así que es prevención: se verificó que `hash_capas` de
+  la semilla 2063913066 a 256² queda **idéntico** generando con el pipeline anterior y con el
+  nuevo. `generador/pipeline.py`.
+
+### Verificación
+- Pruebas nuevas: 7 en `tests/js/render_util.test.cjs` (fuego, fogatas, antorchas y efectos fuera
+  de la vista; movimiento por debajo de medio píxel; seguir manda por encima de la vista; sin dato
+  de vista no cambia nada), 3 en `tests/js/escena_noche.test.cjs` (el canvas no supera el
+  viewport, no crece con el mapa, y de cerca gana resolución), 1 en
+  `tests/test_estado_liviano.py`, 1 en `tests/test_persistencia.py` (incluida la recuperación tras
+  recargar, para que la puerta no pueda perder estado) y 2 en `tests/test_generador_datos.py`.
+- El RED de la capa de noche se verificó contra el `escena.js` de HEAD, no sólo por construcción:
+  da «ancho 3072 supera el viewport 1920».
+- JS: **144 pruebas pasan** (`node --test "tests/js/*.test.cjs"`).
+- Python: **714 pasan, 4 fallan**, y las 4 son preexistentes (ver la nota sobre la suite).
+- 8 pruebas nuevas en `tests/test_cavernas_rng.py`: reproducibilidad en el mismo proceso y **entre
+  procesos** (con `PYTHONHASHSEED` distinto), independencia del RNG global de numpy, independencia
+  del orden de consumo de otros streams, aislamiento por nombre de subsistema, y que la caverna
+  siga teniendo huecos alcanzables. Cinco ya pasaban antes: `default_rng(s)` es determinista
+  dentro de una misma versión de numpy, y el defecto era la dependencia de la **versión** de la
+  librería, que ninguna prueba en proceso puede cazar. Quedan como guardas de regresión.
+
+### Cambio de comportamiento — `VERSION_GENERADOR` 1.1.0 → 1.2.0
+- **El sorteo de las cavernas sale del hash posicional.** `_generar_cavernas` sembraba la roca
+  inicial del autómata celular con `np.random.default_rng(s)`: el último uso del generador de bits
+  de numpy en todo el generador, y justo lo que `motor/ruido.py` evita a propósito. Una
+  actualización de numpy podía cambiar una caverna sin que nadie tocara el código. Ahora sale de
+  `derivar_semilla(raiz, "generador.cavernas.roca")` + `ruido_blanco`, y el relieve de la caverna
+  usa el mismo contrato en vez de un `s ^ 0x5EEDCA7E` a mano.
+  **Una misma semilla da otra caverna que en 1.1.0.** Lo que no cambia, verificado con
+  `hash_capas`: el generador **continental** (semilla 42 a 128×128 da `bed36894…` antes y después)
+  y los mundos y cavernas **ya guardados**, porque se guarda el resultado y no la receta — nada lee
+  `version_generador` para decidir si puede cargar un mundo.
+- `ruido_blanco` en `motor/ruido.py`: `_hash2` con nombre público, para no importar un privado
+  entre paquetes. Toma coordenadas difundidas, así que no materializa las rejillas enteras.
+
+### Pendiente
+- `tabla_clima(reg)` escribe el caché global del proceso, así que pasarle un registro contamina a
+  quien llame después. Las pruebas nuevas lo guardan y lo restauran; el wart sigue ahí.
+
+### Nota sobre la suite
+La suite estaba **roja antes de este escalón**: `f6d513c` completó la mudanza del pipeline a
+`mundo_vivo.generador` y quitó el shim `motor/generador.py`, pero no actualizó los tests, así que
+13 módulos no se podían ni importar y nada corría. Se repuntaron los 14 imports (commit aparte, no
+es parte del escalón). Eso dejó a la vista 4 fallos preexistentes, ninguno relacionado: tres
+`'Simulacion' object has no attribute 'rng'` (tests que siembran el RNG único que reemplazaron los
+14 flujos derivados) y `test_default_sin_switch_es_false`. No se tocan: arreglarlos pide decidir
+qué flujo derivado siembra cada uno.
+
 ## Sin publicar — Integridad cognitiva CE↔Mundo Vivo (E2)
 
 ### Nuevo
