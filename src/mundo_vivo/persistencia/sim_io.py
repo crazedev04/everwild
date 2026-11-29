@@ -645,9 +645,32 @@ def guardar_simulacion(con, sim: Simulacion) -> None:
         exp["colonias"] = json.dumps(sim.exportar_colonias(), separators=(",", ":")).encode("utf-8")
         if sim._fauna_lista:
             exp["fauna"] = json.dumps(sim.fauna.exportar(), separators=(",", ":")).encode("utf-8")
+        # Puerta de "cambió algo": los mapas dinámicos son un byte por celda y se reescribían
+        # enteros en cada guardado aunque nada se hubiera movido. En un mundo de 3072² eso es
+        # ~1,7 MB al WAL cada 10 segundos reales, o sea ~600 MB por hora de reloj.
+        #
+        # Se compara el blob YA COMPRIMIDO contra el último que se escribió, no un hash de los
+        # bytes crudos: medido, comprimir una capa de 9 MB con zlib nivel 1 cuesta 3,5 ms y
+        # hashearla con blake2b cuesta 12,3 ms, porque son arrays muy comprimibles. Comprimir
+        # ya era barato; lo que sobra es la escritura.
+        #
+        # El caché vive en memoria, así que el primer guardado después de cargar el mundo
+        # escribe todo: la puerta nunca puede dar por guardado algo que no está en el disco.
+        cache = getattr(sim, "_blobs_escritos", None)
+        if cache is None:
+            cache = sim._blobs_escritos = {}
+        escritos = {}
         for clave, valor in exp.items():
+            k = clave_dim(clave, sim.dimension)
+            if cache.get(k) == valor:
+                continue                 # idéntico a lo que ya está en la base: no se reescribe
             con.execute("INSERT OR REPLACE INTO estado_dinamico (clave, valor, actualizado_min) VALUES (?,?,?)",
-                        (clave_dim(clave, sim.dimension), valor, sim.t))
+                        (k, valor, sim.t))
+            escritos[k] = valor
+    # El caché se actualiza DESPUÉS de que la transacción cerró bien. Si se actualizara dentro y
+    # el `with con:` hiciera rollback, el próximo guardado se saltearía un blob que nunca llegó
+    # al disco: la puerta estaría dando por guardado algo perdido.
+    cache.update(escritos)
 
 
 def _procesar_interno(con, sim: Simulacion, e: dict) -> None:

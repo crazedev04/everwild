@@ -1,5 +1,213 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Escalón 1 del estudio de rendimiento
+
+Primer escalón de `docs/ESTUDIO_ARQUITECTURA_RENDIMIENTO.md`: lo que cuesta poco y se nota mucho.
+Ningún cambio toca la arquitectura modular, el contrato del visor ni el determinismo del mundo.
+
+### Arreglado
+- **El visor dibujaba 60 cuadros por segundo para siempre.** `necesitaAnimacion` devolvía `true`
+  si existía **una sola fogata en todo el mundo**, sin mirar visibilidad ni zoom, así que el
+  planificador bajo demanda encadenaba cuadros indefinidamente: con la cámara quieta, de día y
+  mirando una esquina vacía, la escena completa se rerasterizaba 60 veces por segundo. Ahora el
+  predicado recibe el rectángulo visible (ya expandido por el llamador, que es el único que
+  conoce `tam_celda_m` y los radios en metros) y sólo cuenta lo que cae adentro. El movimiento
+  suavizado se mide en píxeles de pantalla: por debajo de medio píxel no se encadena cuadro. Sin
+  el dato de vista el comportamiento es el de antes, así que las dos rutas de dibujo siguen
+  valiendo. `ui/render-util.js`, `ui/vivo.js`, `ui/render/renderer.js`.
+- **La capa de noche se dimensionaba en celdas del mundo, no en píxeles de pantalla.** `vis` está
+  acotado al mapa y no al viewport, así que en un mundo de 3072² a zoom bajo el canvas oscuro era
+  de 3072×3072 (36,0 MB) y se limpiaba y rellenaba en **cada cuadro**. Medido con un arnés de
+  lienzos falsos y un viewport de 1920×1080: **36,0 MB → 2,25 MB a z=0,25 (16× menos)**, igual a
+  z=1, y a z=40 pasa de 48×27 estirado 40× a 1920×1080 nítido (ahí cuesta más: se paga resolución
+  real en lugar de un blit borroso). El techo ahora es el tamaño de la pantalla, pase lo que pase
+  con el mapa. El blit quedó 1:1 y sin suavizado. `ui/render/escena.js`.
+- **El bloque `cerebro` se recalculaba a 1 Hz y se transmitía a 10 Hz.** `est["cerebro"]` estaba
+  fuera del `if pesado:` del bucle. Pasó a `_estado_liviano`, junto a `vitales`, que ya tenía esa
+  puerta. Medido en un mundo de 192² con 4 habitantes: **659 B × 9 cuadros de más por segundo =
+  5.931 B/s, el 9,1 % del flujo de estado**. El visor mergea y `estadoCerebro` ignora un bloque
+  ausente, así que la pantalla no pierde nada. `api/vivo.py`.
+- **Los mapas dinámicos se reescribían enteros en cada guardado aunque nada hubiera cambiado.**
+  `fuego`, `quemado`, `combustible`, `nieve` y `desgaste` son un byte por celda: en un mundo de
+  3072² son ~1,7 MB al WAL cada 10 segundos reales, ~600 MB por hora de reloj. Ahora se compara
+  el blob **ya comprimido** contra el último escrito y se saltea el que no cambió. Medido: **90 →
+  35 filas en 5 guardados inactivos** (se saltean las 11 de `estado_dinamico`). La puerta se
+  compara contra lo comprimido y no contra un hash de los bytes crudos porque, medido, comprimir
+  una capa de 9 MB con zlib nivel 1 cuesta **3,5 ms** y hashearla con blake2b cuesta **12,3 ms**:
+  comprimir ya era barato, lo que sobraba era la escritura. El caché se actualiza **después** de
+  que cierra la transacción, para que un rollback no deje por guardado algo que nunca llegó al
+  disco. `persistencia/sim_io.py`.
+- **El orden de la tabla de clima dependía del orden de descubrimiento de archivos.**
+  `filas.sort(key=prioridad)` es estable, así que dos biomas que empatan en prioridad quedaban
+  ordenados por el orden del registro: agregar o renombrar un JSON de bioma podía cambiar la
+  clasificación en silencio, sin mover `VERSION_GENERADOR`. Ahora el orden es total (prioridad,
+  `id_numerico`). Hoy ningún bioma empata, así que es prevención: se verificó que `hash_capas` de
+  la semilla 2063913066 a 256² queda **idéntico** generando con el pipeline anterior y con el
+  nuevo. `generador/pipeline.py`.
+
+### Verificación
+- Pruebas nuevas: 7 en `tests/js/render_util.test.cjs` (fuego, fogatas, antorchas y efectos fuera
+  de la vista; movimiento por debajo de medio píxel; seguir manda por encima de la vista; sin dato
+  de vista no cambia nada), 3 en `tests/js/escena_noche.test.cjs` (el canvas no supera el
+  viewport, no crece con el mapa, y de cerca gana resolución), 1 en
+  `tests/test_estado_liviano.py`, 1 en `tests/test_persistencia.py` (incluida la recuperación tras
+  recargar, para que la puerta no pueda perder estado) y 2 en `tests/test_generador_datos.py`.
+- El RED de la capa de noche se verificó contra el `escena.js` de HEAD, no sólo por construcción:
+  da «ancho 3072 supera el viewport 1920».
+- JS: **144 pruebas pasan** (`node --test "tests/js/*.test.cjs"`).
+- Python: **714 pasan, 4 fallan**, y las 4 son preexistentes (ver la nota sobre la suite).
+- 8 pruebas nuevas en `tests/test_cavernas_rng.py`: reproducibilidad en el mismo proceso y **entre
+  procesos** (con `PYTHONHASHSEED` distinto), independencia del RNG global de numpy, independencia
+  del orden de consumo de otros streams, aislamiento por nombre de subsistema, y que la caverna
+  siga teniendo huecos alcanzables. Cinco ya pasaban antes: `default_rng(s)` es determinista
+  dentro de una misma versión de numpy, y el defecto era la dependencia de la **versión** de la
+  librería, que ninguna prueba en proceso puede cazar. Quedan como guardas de regresión.
+
+### Cambio de comportamiento — `VERSION_GENERADOR` 1.1.0 → 1.2.0
+- **El sorteo de las cavernas sale del hash posicional.** `_generar_cavernas` sembraba la roca
+  inicial del autómata celular con `np.random.default_rng(s)`: el último uso del generador de bits
+  de numpy en todo el generador, y justo lo que `motor/ruido.py` evita a propósito. Una
+  actualización de numpy podía cambiar una caverna sin que nadie tocara el código. Ahora sale de
+  `derivar_semilla(raiz, "generador.cavernas.roca")` + `ruido_blanco`, y el relieve de la caverna
+  usa el mismo contrato en vez de un `s ^ 0x5EEDCA7E` a mano.
+  **Una misma semilla da otra caverna que en 1.1.0.** Lo que no cambia, verificado con
+  `hash_capas`: el generador **continental** (semilla 42 a 128×128 da `bed36894…` antes y después)
+  y los mundos y cavernas **ya guardados**, porque se guarda el resultado y no la receta — nada lee
+  `version_generador` para decidir si puede cargar un mundo.
+- `ruido_blanco` en `motor/ruido.py`: `_hash2` con nombre público, para no importar un privado
+  entre paquetes. Toma coordenadas difundidas, así que no materializa las rejillas enteras.
+
+### Pendiente
+- `tabla_clima(reg)` escribe el caché global del proceso, así que pasarle un registro contamina a
+  quien llame después. Las pruebas nuevas lo guardan y lo restauran; el wart sigue ahí.
+
+### Nota sobre la suite
+La suite estaba **roja antes de este escalón**: `f6d513c` completó la mudanza del pipeline a
+`mundo_vivo.generador` y quitó el shim `motor/generador.py`, pero no actualizó los tests, así que
+13 módulos no se podían ni importar y nada corría. Se repuntaron los 14 imports (commit aparte, no
+es parte del escalón). Eso dejó a la vista 4 fallos preexistentes, ninguno relacionado: tres
+`'Simulacion' object has no attribute 'rng'` (tests que siembran el RNG único que reemplazaron los
+14 flujos derivados) y `test_default_sin_switch_es_false`. No se tocan: arreglarlos pide decidir
+qué flujo derivado siembra cada uno.
+
+## Sin publicar — Integridad cognitiva CE↔Mundo Vivo (E2)
+
+### Nuevo
+- **Estados de propuesta para trazabilidad de integridad**: cada proposal_id transita por `recibida` (cacheada desde CE) → `entregada` (entregada al motor) → `ejecutada` (el motor confirmó aplicación en `registrar_resultado`) → `resultado_enviada` (resultado enviado a CE por el emisor) → `reconciliada` (ACK enviado tras el resultado, CE lo recibió). Estados en `MundoVivoRemoteAdapter._propuesta_estado`, con marca de tiempo por transición en `_propuesta_tiempo_estado`.
+- **Detección de anomalías de integridad cognitiva**: `MundoVivoRemoteAdapter.detectar_anomalias_integridad()` identifica propuestas atascadas en estados intermedios: `entregada_sin_ejecutar` (el motor nunca llamó a `registrar_resultado`), `ejecutada_sin_resultado` (el motor ejecutó pero el resultado nunca se envió), `resultado_sin_reconciliar` (el resultado se envió pero el ACK no se confirmó). Umbral configurable (default 60 s).
+- **Métricas de integridad en `estado()` y `snapshot()`**: el cerebro remoto reporta `estados_propuesta` (conteo por estado) y `anomalias_integridad` (cantidad de propuestas atascadas), expuesto al heartbeat y al panel de cerebro.
+
+### Arreglado
+- **`propuesta_disponible` / `propuesta_fresca` marcan 'entregada' (no 'ejecutada')**: recibir una propuesta no implica que se haya ejecutado; el motor confirma la ejecución por separado vía `registrar_resultado`. Esto evita contar como ejecutada una propuesta que el motor nunca llegó a aplicar.
+
+### Verificación
+- 12 pruebas nuevas en `tests/test_cerebro_remoto.py`: transiciones `recibida→entregada→ejecutada→reconciliada`, idempotencia de `marcar_propuesta_ejecutada`, distribución de estados, 4 casos de anomalía (entregada sin ejecutar, ejecutada sin resultado, resultado sin reconciliar, recibida sin entregar), ausencia de anomalía cuando todo está reconciliado, y `estado()` con conteo de anomalías. Suite remota: 128 passed; el fallo de `test_mundos_nuevos_nacen_conectados_a_ce` (falta `fastapi` en el entorno) es previo e idéntico en la rama base.
+
+## Sin publicar — Pensamiento: el destino se muestra sólo si la acción se desplaza
+
+### Arreglado
+- **`_pensamiento_de` ya no inventa un desplazamiento en acciones que no se mueven**: antes agregaba `(voy por {destino})` a cualquier propuesta con `parameters.target`, así que una decisión `rest` con `target="comida"` (CE lo manda igual en acciones que no lo usan) se mostraba como «Estoy cansado: me voy a acostar (voy por comida)». Ahora el destino sólo se muestra para acciones que realmente van hacia él (`drink, eat, gather, move_to, explore, ir, buscar, juntar, fabricar, encender, tomar_fuego, usar, cocinar, curar, beber, comer`); `rest`, `wait`, `esperar` y demás lo omiten. La ejecución física no cambia (se seguía durmiendo); el arreglo es sólo del texto explicativo que ve la ficha. Constante `_ACCIONES_CON_DESTINO` en `agentes/cerebro_cognitivo.py`.
+
+### Verificación
+- 7 pruebas nuevas en `tests/test_cerebro_remoto.py` (`rest`/`wait`/`esperar` omiten destino; `drink`/`eat` lo conservan; el resto del catálogo respeta su semántica). Suite remota + cognitiva: 112 passed; el fallo de `test_cerebro_cognitivo` (20 días) es previo e idéntico en la rama base.
+
+## Sin publicar — Zona térmica 3×3 y `warm` que se desplaza al fuego
+
+### Arreglado
+- **La fogata calienta una cuadrícula 3×3, no un radio**: el calor de **confort** (`trabajo=False`, el que siente el habitante) deja la caída radial y pasa a una zona 3×3 centrada en la celda de la fogata —centro aporte máximo (600 °C), cuatro ortogonales alto (0,66 → 396 °C), cuatro esquinas medio (0,33 → 198 °C), fuera nada—; se ignoran las fogatas apagadas (`hasta <= t`) y varias fogatas se combinan por **máximo** (nunca por suma, así dos fuegos no dan 1200). El calor de **fabricación** (`trabajo=True`) conserva el núcleo escalonado de siempre, así que no cambia nada de lo que se puede fabricar al lado del fuego. Constantes en `motor/fabricacion.py` (`FUEGO_3X3_*`) y helper `_aporte_fogata_3x3`.
+- **`warm` ya no espera clavado: se desplaza a una celda calentada**: antes, con `calor` crítico y fuego a la vista, el cerebro remoto traducía `warm` a `esperar 30` sin moverse —y si estaba fuera del radio no calentaba nunca—. Ahora `_calentarse` comprueba si ya está en zona térmica efectiva (aporte ≥ 0,5 del tope: centro u ortogonal) y entonces espera; si no, `_celda_calida_alcance` elige una celda de la 3×3 (ortogonal preferida, esquina si no), respetando caminabilidad, obstáculos y sin pisar la celda del fuego ni la de otro habitante, y emite `ir`. Si no hay fogata encendida, ninguna celda alcanzable, o la mejor celda es la que ya ocupa, devuelve `None` (CE replanifica, sin falso éxito). La recuperación es física real: un habitante a −5 °C percibidos fuera de la zona pasa a ~47 °C en la ortogonal.
+
+### Verificación
+- 5 pruebas nuevas en `tests/test_calor.py` (distribución 3×3 exacta 600/396/198/0; fogata apagada no calienta; dos fogatas no suman; fabricación conserva el núcleo; la fogata baja la severidad del frío y el exterior no cambia). 2 pruebas de `tests/test_hogar.py` reescritas del radial viejo a la 3×3. 1 prueba de `tests/test_cerebro_remoto.py` reescrita: `warm` espera en zona efectiva, va a la 3×3 desde el exterior, y `None` sin fuego.
+- Suites relevantes en verde: `test_calor` 21, `test_hogar` 15, `test_cerebro_remoto` 78 (incluye la integración con CE real), `test_metalurgia`+`test_electricidad`+`test_fauna` 157. El fallo de `test_cerebro_cognitivo` (20 días) y los módulos que no colectan (`mundo_vivo.motor.generador` inexistente) son previos e idénticos en la rama base.
+
+## Sin publicar — Catálogo dinámico de capacidades (MV es la fuente de verdad)
+
+### Nuevo
+- **MV publica su catálogo real de capacidades en Cognitive Engine**: al dar de alta un habitante, tras autorizar su cerebro, el adaptador hace `POST /brains/{id}/capabilities` con las acciones abstractas que el motor **ejecuta de verdad** (`drink`→beber, `eat`→comer/juntar, `rest`→dormir, `warm`→calentarse, `gather`, `move_to`→ir, `explore`, `wait`). CE planifica con ese catálogo; MV sigue validando y ejecutando (CE sólo propone). La fuente de verdad es el host, no un catálogo por defecto de CE.
+- **`warm` (calentarse) completa el catálogo ejecutable**: el frío es una necesidad real del cuerpo, así que la observación ahora comunica `calor` (misma fórmula que el cerebro embebido: `100 - 100*frio`). Con `calor` crítico y un fuego a la vista, CE forma `satisfy_calor` y propone `warm`, que el motor ejecuta quedándose al lado del fuego (el radio ya calienta). Es la única capacidad nueva que se registra sin inventar nada: el resto del catálogo embebido necesita hechos que la observación remota todavía no manda (presa, crudo, receta, material, objeto usable, animal, pareja) o son necesidades no críticas por diseño (compañía, familia, herramientas, curiosidad), así que quedan documentadas como incompletas, no registradas.
+- **Registro idempotente y verificado por GET**: `registrar_capacidades` envía el catálogo y lo confirma con `GET /brains/{id}/capabilities`; si coincide, marca el cerebro como al día y **no reenvía por tick**. Ante un CE caído reintenta acotado y no rompe el alta del habitante. Un adapter nuevo (reinicio/reconexión) parte con el set vacío y vuelve a registrar en el próximo alta.
+- **Métodos del cliente**: `enviar_capacidades` (POST), `capabilidades` (GET) y `registrar_capacidades` (POST+verificación) en `MundoVivoRemoteAdapter`, reutilizando el mismo transporte (token, timeout, conteo de errores) que el resto.
+
+### Arreglado
+- **El id del cerebro viaja literal en la ruta de capacidades**: codificar los `:` del id (`e2e%3A...`) rompía el match porque el servidor de CE no decodifica segmentos de ruta. Ahora la ruta usa el id tal cual, igual que el resto del cliente CCA. Síntoma: `404 brain_not_found` contra un cerebro que sí existía.
+
+### Verificación
+- 9 pruebas nuevas en `tests/test_cerebro_remoto.py` (catálogo real = las 8 ejecutables con claves simbólicas del contrato; `warm` con need `calor`; `calor` real del frío; `warm`→esperar al fuego o replanificar; POST+GET coincide; idempotente sin re-POST; detecta no-coincidencia; el alta registra el catálogo). Suite remota: 78 passed; con spawn: 86 passed.
+- E2E contra CE real (HEAD `feat/dynamic-capability-catalog`): `registrar_capacidades`→`registrado`, GET confirma **8 capacidades (warm incluida)**, segunda llamada `ya_estaba`, 0 errores. El planificador **propone `warm`** con `calor` crítico y fuego visible (goal `satisfy_calor`, `action_type: warm`, target `fuego`). Corrida sostenida de 600 ticks (4 habitantes, mundo descartable): 4/4 vivos a t=1080 min, 45 propuestas→18 aceptadas→14 completadas, 0 errores de transporte; `satisfy_calor` no aparece porque esos habitantes no tienen frío (calor=100), o sea no hay objetivo fantasma. El catálogo quedó persistido en CE para los cerebros de la corrida.
+- No se tocó Cognitive Engine (sólo lectura), ni el renderer, ni el mundo real `datos/mundos/asd.db`.
+
+## Sin publicar — Entrada, creación de mundos y cognición visible
+
+### Nuevo
+- **Pantalla de bienvenida**: con cero mundos ya no hay un cartel suelto sobre un lienzo negro. Hay un paisaje ilustrado (SVG dibujado en el propio HTML, sin archivos ni dependencias) que se mueve despacio —sol, nubes, agua, pasto, luciérnagas— y dos salidas claras: crear el primer mundo o abrir el menú de mundos. Respeta `prefers-reduced-motion`.
+- **Cognición del habitante en la ficha**: `GET /api/mundos/{mundo}/habitantes/{id}/cognicion` lee de Cognitive Engine lo que el cerebro recuerda (memoria episódica, semántica y espacial, habilidades y objetivo actual) por las rutas de lectura que el servicio **ya publica**, sin duplicar ese estado ni tocar CE. Si no se puede preguntar, la ficha dice eso; las secciones vuelven `null`, nunca `[]`.
+- **Pantalla de carga con estados reales**: fases `preparando`, `generando`, `poblando`, `listo` y `error` que manda el servidor. El porcentaje sólo se muestra mientras el generador informa avance de verdad; cuando no informa (poblar el mundo), la barra pasa a indeterminada en vez de quedarse clavada en 100%. Ilustración propia de una semilla germinando.
+
+### Arreglado
+- **El menú de mundos ya no deja botones muertos**: sin mundos, exportar y eliminar quedan deshabilitados y el panel explica que todavía no hay ninguno, en vez de mostrar un selector vacío y botones que no responden.
+- **Vitales en tiempo real**: las barras de la ficha se pintaban una sola vez, al pedir `/habitantes/{id}`, y se quedaban congeladas mientras el cuerpo seguía cambiando. Ahora siguen el estado que ya llega por WebSocket.
+- **Decisiones anotadas en modo remoto**: el override de `registrar_resultado` no llamaba a `_anotar_decision`, así que la tabla `decisiones` quedaba vacía (875 decisiones y cero filas en el mundo `das`) y «Lo que pensó» no podía mostrar nada. Se anota la propuesta que CE mandó, con su objetivo y su confianza; `_PropuestaRemota` conserva además la justificación que antes se descartaba.
+- **El panel de cerebro dice la verdad con cognición remota**: mostraba «Modelo de lenguaje apagado», que es de otro cerebro. Ahora informa decisiones recibidas, cola, descartes por llegar tarde y errores de conexión reales.
+- **Pensamiento en castellano**: el vocabulario abstracto de CE (`drink`, `rest`, `explore`) se cuenta como lo contaría la persona, sin jerga de planificador.
+
+### Cambiado
+- **La conexión con Cognitive Engine es automática**: desaparece el checkbox del modal. `NuevoMundo.conectar_cca` pasa a `True` por defecto y el cliente lo manda explícito; el campo sigue en el contrato para pedir lo contrario.
+- **El modal de creación ya no pide modelo de lenguaje**: `ajustes.modelo` lo lee el cerebro híbrido (`agentes/mente.py`), que un mundo nuevo no usa. El campo sigue en Ajustes, que es donde configura algo real. Semilla, tamaño, nombre y población se conservan.
+- **El error de creación no se cierra solo**: queda el motivo en pantalla y un botón para volver, en vez de desaparecer a los 6 segundos.
+
+### Verificación
+- 18 pruebas nuevas: 9 en `tests/js/shell.test.cjs` (bienvenida sin imágenes externas, movimiento reducido, menú sin botones muertos, modal sin CE ni modelo, fases reales sin porcentajes inventados, vitales en vivo, cognición que distingue vacío de incontactable) y 9 en `tests/test_cerebro_remoto.py` (propuesta con confianza y justificación, decisión anotada contra un mundo real en disco, pensamiento sin jerga, rutas de cognición de sólo lectura, sección desconocida, CE caído, conexión por defecto).
+- 473 pruebas de Python y 134 de JS pasan. Los 2 fallos y los 13 módulos que no colectan son previos e idénticos en la rama base.
+- Revisión en navegador con el servidor real: bienvenida con cero mundos, menú vacío con botones deshabilitados, creación de 1024 y 2048 con fases reales («Levantando el relieve» 2%, «Sembrando los biomas» 68%), nombre duplicado resuelto por el servidor como `grande_2`, vitales con valores distintos entre barras, y el panel de cerebro informando «0 decisiones recibidas · ⚠ 378 errores de conexión» con el servicio de CE apagado.
+- No se tocó Cognitive Engine, ni el renderer, ni el diseño interior de la Etapa 3C.
+
+## Sin publicar — El cerebro remoto deja de tener una necesidad fantasma de descanso
+
+### Arreglado
+- **`rest` viaja en la observación**: `_observacion_remota` mandaba `sed`, `hambre`, `energy` y `salud`, pero no `rest`, que Cognitive Engine trae entre sus necesidades por defecto. Al no informarla, CE no la marcaba `host_driven`, la decaía por su cuenta (0,5 por tick) y `satisfy_rest` dominaba la deliberación con una necesidad que Mundo Vivo no puede satisfacer. Medido en el mundo `das` (75.277 minutos simulados): `rest` fue la acción propuesta 2.611 veces de 4.937 y `satisfy_rest` el objetivo de 2.555, el **52%** de las decisiones; Fausto murió de sed con `sed` en 0 pidiendo `rest` veinte veces seguidas.
+- **Una sola fuente del mapeo del cuerpo**: `CerebroCognitivoRemoto._necesidades_del_cuerpo` arma el diccionario completo con la escala del contrato. El cansancio en Mundo Vivo no es una barra aparte —es `energia`, lo único que repone dormir—, así que `rest` informa esa misma medida; del lado de CE siguen siendo dos necesidades separadas con sus propios umbrales (`energy` 35, `rest` 20).
+
+### Verificación
+- 7 pruebas nuevas en `tests/test_cerebro_remoto.py`: `rest` presente y con el valor real, sigue el estado del habitante, acotado a [0,100], las otras necesidades sin cambios ni nombres de más, y contra el `NeedsSystem` real de la distribución: `rest` queda `host_driven` y `tick_decay` deja de bajarlo, más la reproducción del defecto (sin informarlo, CE sí lo baja) y el umbral crítico siguiendo al cuerpo.
+- Reproducción medida contra el commit base: 6 de las 7 pruebas fallan antes del cambio.
+- 465 pruebas de Python y 125 de JS pasan. Los 2 fallos y los 13 módulos que no colectan son previos e idénticos en la rama base.
+- No se tocó Cognitive Engine, ni sus contratos, ni el cerebro embebido, ni la política de planificación, ni el catálogo de capacidades, ni la ventana de frescura, ni la interfaz.
+
+## Sin publicar — Caparazón inmersivo de la interfaz (Etapa 3C del rediseño)
+
+### Nuevo
+- **Vista inmersiva**: el lienzo ocupa la pantalla entera. Se fueron la barra de aplicación permanente y la columna lateral fija; quedan indicadores ligeros en las esquinas, un reloj compacto y una barra contextual que aparece al interactuar con el mundo y se esconde sola (no se esconde con un poder armado).
+- **Administración de mundos como overlay** (`#ov-mundos`): mundo activo, exportar, nuevo y eliminar, bajo demanda desde el HUD y con `Escape` para cerrar.
+- **Riel de paneles y cajón contextual**: ocho paneles en un riel lateral; el cajón arranca cerrado y se abre al elegir uno. Seleccionar a alguien abre su ficha sola.
+- **Panel de ecosistema**: clima y tiempo, población, **qué está haciendo la gente** (agregado de `accion` de los vivos), era y últimos sucesos, todo del mismo mensaje de estado que ya llegaba. Lo que el servidor no manda se muestra como «sin dato», no como cero.
+- **Móvil real**: el cajón es una hoja inferior y el riel se apoya encima en vez de quedar tapado.
+
+### Arreglado
+- **Inspector reordenado** según el diseño original: identidad → vitales → mente → relaciones → historia, con rótulos de grupo.
+- **Vacíos honestos en la ficha**: «Lo que pensó» explica que con cerebro remoto la cognición no deja el texto de cada decisión en la base de este mundo (la API los lee de `decisiones`, que el puente remoto no escribe), en vez de culpar a un modelo apagado. «Lo que aprendió» ya no promete una reflexión que sin modelo de lenguaje nunca ocurre, y usa la cadencia real (cada 3 días del mundo, `mente.py`), no «una vez por día».
+- **Vitales de los muertos**: se ocultan. Mantenían el último valor leído y le ponían «Agua: lleno» a quien había muerto de sed.
+- **Sin CSS embebido**: `index.html` quedó como estructura; el estilo vive en `ui/shell.css` (deuda que la Etapa 2 había diferido).
+
+### Verificación
+- `tests/js/shell.test.cjs`: resúmenes de clima y población con datos ausentes, actividad agregada, motivos de vacío por tipo de cerebro, y un **inventario de controles** que falla si el HTML pierde un id que usan `mapa.js`, `vivo.js`, `shell.js` o `escena.js`. 125 pruebas JS pasan.
+- Revisión visual con el mundo real corriendo (escritorio y móvil 375×812): sin errores de consola, HUD sin superposiciones, overlay de mundos, cajón, ficha con los dos mensajes honestos y hoja inferior con el riel accesible.
+- Suite de Python: 458 pasan. Los 2 fallos y los 13 módulos que no colectan son previos e idénticos en la rama base.
+- No se tocó el motor, la persistencia, el backend, `ui/mapa.js`, `ui/sprites.js` ni `ui/render/*` (E1–E8 intactos; el mapa quedó fuera de esta etapa).
+
+## Sin publicar — El agua deja de volverse invisible con sed mortal
+
+### Arreglado
+- **`_costo_ruta` mide el tiempo real de marcha**: sumaba `Terreno.costo` en crudo, sin el tope que `velocidad_en` sí aplica al mover gente. En las cuatro posiciones de muerte del mundo `ssa` sobreestimaba el viaje entre 5 y 23 veces (12 celdas a 60 m daban 2.531 segundos cuando el movimiento real tarda 132). El tope pasa a tener una sola fuente, `Terreno.tope_segundos_celda`, y `velocidad_en` y `_costo_ruta` leen los mismos segundos por celda vía `Terreno.segundos_celda`.
+- **`_t_marcha_agua` es el tiempo que queda hasta morirse, no hasta tener sed**: medía sólo el plazo hasta `SED_CRITICO`, así que con la sed ya pasada valía exactamente 0. Con presupuesto 0 ninguna orilla pasaba el filtro de `agua_cercana` y el agua desaparecía de la percepción con sed entre 77,8 y 82,3 (por debajo de `SED_DESPIERTA`), que es un estado absorbente: lo único que baja la sed es beber. Ahora suma los dos tramos de las constantes de `_actualizar`: tiempo hasta la sed crítica más la salud restante dividida por `SALUD_BAJA_SED`.
+- **`SALUD_BAJA_SED` como constante única**: la pérdida de salud por sed crítica (0,3 por minuto) estaba inline en `_actualizar` y ahora alimenta también el presupuesto de marcha, así las dos cuentas no pueden separarse.
+
+### Verificación
+- `tests/test_agua_sed_critica.py` (19 tests): misma orilla con sed 0 y 100 y en todo el rango (55, 80, 89,9, 90, 95, 100) desde rutas de 12, 13, 14 y 17 celdas; el costo de ruta coincide celda por celda con `60/velocidad_en`; `velocidad_en` congelada contra la fórmula vieja; presupuesto exacto por tramos con sed bajo, igual y sobre el umbral crítico; salud reducida, agotada y negativa; ruta que no se alcanza antes de morir se sigue descartando; agua al lado se devuelve siempre.
+- Reproducción del defecto medida contra el commit base: rutas de 12 a 17 celdas con `_costo_ruta` de 10.126 a 26.392 segundos contra un presupuesto de 0 segundos, y `agua_cercana` devolviendo `None` con sed 100 donde con sed 0 devolvía orilla.
+- 458 tests pasan. Dos fallos y 13 errores de colección son previos al cambio e idénticos en el commit base (import roto `mundo_vivo.motor.generador`, y el test de 20 días que muere por `agotamiento`, no por sed).
+- No se tocaron las constantes fisiológicas, ni la traducción de acciones, ni la percepción, ni la exploración, ni la persistencia.
+
 ## Sin publicar — Circuito de supervivencia remoto (energía canónica + comida)
 
 ### Arreglado

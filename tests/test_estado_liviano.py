@@ -9,7 +9,7 @@ from __future__ import annotations
 import unittest
 
 from mundo_vivo.agentes.genoma import genoma_fundador
-from mundo_vivo.motor.generador import generar_mundo
+from mundo_vivo.generador import generar_mundo
 from mundo_vivo.motor.simulacion import HabitanteSim, Simulacion
 
 
@@ -54,6 +54,29 @@ class TestEstadoLiviano(unittest.TestCase):
         self.assertIn("atributos", hb)
         self.assertIn("salud", hb)
         self.assertIn("fuego", d)
+
+
+def test_cerebro_solo_viaja_en_el_cuadro_pesado(tmp_path, monkeypatch):
+    """El bloque del cerebro se recalcula una vez por segundo: no tiene por qué viajar diez.
+
+    Estaba fuera del `if pesado` del bucle, así que se serializaba y se transmitía en cada
+    cuadro liviano. El visor mergea (`ui/vivo.js`) y `estadoCerebro` ignora un bloque ausente,
+    así que omitirlo en el cuadro liviano no le quita nada a la pantalla.
+    """
+    monkeypatch.delenv("MUNDO_VIVO_CEREBRO", raising=False)
+    from mundo_vivo.api.vivo import Ejecutor
+    from mundo_vivo.persistencia import mundo_io
+
+    ruta = mundo_io.crear_mundo(tmp_path, 11, 64, 64, tam_celda_m=50)
+    ej = Ejecutor(ruta)
+    try:
+        assert "cerebro" not in ej._estado_liviano(False)
+        pesado = ej._estado_liviano(True)
+        assert "cerebro" in pesado
+        assert "tope" in pesado["cerebro"]
+        assert "atencion" in pesado["cerebro"]
+    finally:
+        ej.con.close()
 
 
 class TestMotorNoConoceVisor(unittest.TestCase):

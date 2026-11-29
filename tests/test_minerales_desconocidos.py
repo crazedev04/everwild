@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import unittest
 
-from mundo_vivo.motor.generador import generar_mundo
+from mundo_vivo.generador import generar_mundo
 from mundo_vivo.motor.minerales import ETIQUETA_MENA
 from mundo_vivo.motor.simulacion import HabitanteSim, Simulacion
 from tests.test_calor import _ensenar

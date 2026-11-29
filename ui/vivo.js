@@ -62,6 +62,7 @@
     desconectar();
     V.nombre = nombre; V.meta = meta; V.habs = {}; V.efectos = []; V.eventos = []; V.sel = null; V.estado = null;
     V.oscuro = null; V.ceniza = { canvas: null, v: -1, pedido: 0 }; V.nieve = { canvas: null, v: -1, pedido: 0 };
+    if (window.Shell) window.Shell.ponerMundo(nombre);
     $("feed").innerHTML = ""; $("ficha")._html = null; $("ficha").innerHTML = "<p class='nota'>Elegí a alguien de la lista o en el mapa para ver qué piensa, a quién quiere y qué recuerda.</p>";
     $("ficha-cab").classList.remove("visible"); $("habitantes")._ids = null; $("habitantes").innerHTML = ""; $("recetas")._html = null; $("fauna-lista")._html = null;
     conectar();
@@ -115,6 +116,7 @@
     switch (m.tipo) {
       case "hola":
         V.velocidades = m.velocidades; V.velocidad = m.velocidad;
+        V.cerebroNombre = m.cerebro;
         $("cerebro-txt").textContent = "Cerebro: " + m.cerebro;
         V.ajustes = m.ajustes; V.modulosDesc = m.modulos_desc; V.faunaCat = m.fauna_cat || []; armarModulos();
         armarVelocidades(); armarDimensiones(m.dimensiones, m.dimension); aplicarEstado(m.estado); break;
@@ -157,6 +159,9 @@
       if (o) Object.assign(o.d, { salud, sed, energia, hambre, temp, frio });
     }
     if (Date.now() - V.fichaT > 2000) { V.fichaT = Date.now(); listaHabitantes(); }
+    pintarVitales();                      // las barras de la ficha siguen al cuerpo, no a la última consulta
+    // El ecosistema se arma del mismo estado: clima, población y actividad agregada.
+    if (window.Shell) window.Shell.pintarEcosistema(V.estado);
     if (window.RenderIntegracion) RenderIntegracion.despachar(window.App, "alEstado", V.estado);   // puente E1 opt-in
     // Nieve y ceniza continuas desactivadas del loop activo para eliminar tirones de 4 MB en hilo principal
   }
@@ -195,7 +200,22 @@
   }
   function estadoCerebro(c) {
     if (!c) return;
+    // Se guarda entero: la ficha lo necesita para explicar por qué un panel está vacío.
+    V.cerebro = Object.assign({}, c, { nombre: c.nombre || V.cerebroNombre });
     V.pensando = c.llm_activo ? c.pensando : 0;
+    // Cerebro remoto: el panel tiene que contar el estado REAL de la conexión, no hablar
+    // de un modelo de lenguaje que este mundo no usa.
+    if (/remot/i.test(String(V.cerebroNombre || ""))) {
+      const vivo = (c.decisiones || 0) > 0 && !(c.propuestas_pendientes == null);
+      const err = c.errores_transporte || 0;
+      $("cerebro-estado").textContent =
+        "Cognición en Cognitive Engine · " + (c.decisiones || 0) + " decisiones recibidas" +
+        (c.propuestas_pendientes ? " · " + c.propuestas_pendientes + " en cola" : "") +
+        (c.rechazos_obsoletos ? " · " + c.rechazos_obsoletos + " descartadas por llegar tarde" : "") +
+        (err ? " · ⚠ " + err + " errores de conexión" : " · sin errores de conexión") +
+        ((c.decisiones || 0) === 0 ? " · todavía no llegó ninguna decisión: revisá que el servicio esté levantado." : "");
+      return;
+    }
     $("cerebro-estado").textContent = !c.llm_activo ? "Modelo de lenguaje apagado: caminan con reglas simples."
       : !c.llm_disponible ? "⚠ No se pudo usar el modelo (" + (c.ultimo_error || "sin respuesta") + "). Siguen con reglas simples y reintenta solo."
       : "Modelo " + c.modelo + " · pensando: " + c.pensando + (c.tope != null ? " · tope " + Math.round(c.tope) + "×" : "") + (c.latencia_s != null ? " · última respuesta " + c.latencia_s + " s" : "") + " · decisiones: " + c.decisiones_llm + " (rechazadas: " + c.rechazos_llm + ")" + significado(c.semantica);
@@ -225,7 +245,11 @@
     marcarVelocidad();
   }
   function marcarVelocidad() {
-    document.querySelectorAll("#velocidades button").forEach((b) => b.classList.toggle("primario", +b.dataset.v === V.velocidad));
+    document.querySelectorAll("#velocidades button").forEach((b) => {
+      const activa = +b.dataset.v === V.velocidad;
+      b.classList.toggle("primario", activa);
+      b.setAttribute("aria-pressed", activa ? "true" : "false");
+    });
     const lento = V.velocidad > 0 && V.velocidadReal < V.velocidad * 0.8;
     $("vel-real").textContent = V.velocidad === 0 ? "en pausa" : lento
       ? (V.pensando > 0 ? "esperando al modelo (va a ~" + Math.round(V.velocidadReal) + "×)" : "el motor llega a ~" + Math.round(V.velocidadReal) + "×") : "";
@@ -265,6 +289,24 @@
     });
     for (const k of Object.keys(cont._ids)) if (!ids.has(+k)) { cont._ids[k].remove(); delete cont._ids[k]; }
   }
+  // Las barras de la ficha se pintaban UNA vez, cuando se pedía `/habitantes/{id}`, así
+  // que se quedaban congeladas en el valor del momento de hacer clic mientras el cuerpo
+  // seguía cambiando. El estado en vivo ya llega por WebSocket: se pintan con eso.
+  function pintarVitales() {
+    if (V.sel == null) return;
+    const cab = $("ficha-cab");
+    if (!cab || !cab.classList.contains("visible")) return;
+    const hb = V.habs[V.sel];
+    if (!hb || !hb.d.vivo) return;
+    const set = (id, v) => { const el = $(id); if (el) el.style.width = Math.max(0, Math.min(100, v)) + "%"; };
+    set("fc-b-salud", hb.d.salud ?? 0);
+    set("fc-b-agua", 100 - (hb.d.sed ?? 0));
+    set("fc-b-energia", hb.d.energia ?? 0);
+    set("fc-b-comida", hb.d.hambre == null ? 100 : 100 - hb.d.hambre);
+    const acc = $("fc-acc");
+    if (acc) acc.textContent = accionTxt(hb.d) + (hb.d.temp != null ? " · " + Math.round(hb.d.temp) + " °C" + (hb.d.frio > 0.3 ? " · pasando frío" : "") : "");
+  }
+
   function nombreDe(id) { const h = V.habs[id]; return h ? h.d.nombre : "#" + id; }
   function accionTxt(h) {
     if (h.en_fuego) return "¡se quema!";
@@ -317,6 +359,8 @@
   async function elegir(id) {
     V.sel = id; listaHabitantes();
     $("ficha-cab").classList.add("visible");
+    // La ficha es contextual: elegir a alguien abre su cajón, y sólo entonces.
+    if (window.Shell) window.Shell.ir("habitante", true);
     if (V.pedirRender) V.pedirRender();   // anillo de selección en el lienzo
     await refrescarFicha();
   }
@@ -342,6 +386,9 @@
         f.temperamento || ""].filter(Boolean).join(" · ");
       $("fc-acc").textContent = f.causa_muerte ? "Murió por: " + f.causa_muerte : hb ? accionTxt(hb.d) + (hb.d.temp != null ? " · " + Math.round(hb.d.temp) + " °C" + (hb.d.frio > 0.3 ? " · pasando frío" : "") : "") : "";
       const set = (id, v) => { $(id).style.width = Math.max(0, Math.min(100, v)) + "%"; };
+      // De un muerto no hay telemetría nueva: dejar las barras con el último valor
+      // leído mostraba "Agua: lleno" en alguien que murió de sed.
+      $("ficha-cab").classList.toggle("muerto", !vivo);
       if (hb && hb.d.vivo) { set("fc-b-salud", hb.d.salud); set("fc-b-agua", 100 - hb.d.sed); set("fc-b-energia", hb.d.energia);
         set("fc-b-comida", hb.d.hambre == null ? 100 : 100 - hb.d.hambre); }
 
@@ -370,21 +417,38 @@
       const NOM_LUG = { agua: "💧 Agua", peligro: "⚠ Peligro", comida: "🍖 Buena caza", refugio: "🏕 Refugio", hogar: "🏠 Hogar" };
       const lug = Object.entries(f.lugares || {}).filter(([, l]) => l.length).map(([k, l]) => "<div class='rel'><b>" + (NOM_LUG[k] || esc(k)) + "</b>" +
         l.map((p) => "<span class='suave'>(" + Math.round(p[0]) + ", " + Math.round(p[1]) + ")" + (p[3] && k !== "agua" ? " · " + esc(p[3]) : "") + (p[4] > 1 ? " · " + p[4] + " veces" : "") + "</span>").join("") + "</div>").join("");
+      // Un dato que falta se explica, no se disfraza de "todavía nada": el vacío de
+      // pensamientos puede significar "cerebro remoto que no registra", y eso hay que decirlo.
+      const U = window.ShellUtil || {};
+      const porque = (texto) => "<ul class='lista'><li class='vacia porque'>" + esc(texto) + "</li></ul>";
+      const sinPens = U.motivoSinPensamientos ? U.motivoSinPensamientos(V.cerebro, pens.length) : null;
+      const sinApr = U.motivoSinAprendizajes ? U.motivoSinAprendizajes(V.cerebro, f.edad_dias, apr.length) : null;
+      const grupo = (t) => "<div class='grupo-ficha'>" + t + "</div>";
+      // Orden del rediseño: identidad → vitales (en la cabecera) → mente → relaciones → historia.
       poner($("ficha"),
         (datos ? "<div class='ficha-datos'>" + datos + "</div>" : "") +
-        (plan.length ? "<div class='ficha-datos'><div>Se propone: <b>" + plan.map(esc).join(" · ") + "</b></div></div>" : "") +
         (vivo ? "<div class='acciones-ficha'>" +
           "<button id='fc-btn-curar' title='Restablecer salud, energía y saciar sed'>✨ Curar milagrosamente</button>" +
           "<button id='fc-btn-romper' title='Desvincular de su familia para destrabar reproducción sin consanguinidad'>💔 Destrabar linaje</button>" +
           "</div>" : "") +
-        seccion("f-apr", "Lo que aprendió", apr.length, li(apr, (a) => "<li>" + hora(a.t_min) + esc(a.contenido) + "</li>", "Todavía no reflexionó (lo hace una vez por día)."), true) +
-        seccion("f-lug", "Lugares que recuerda", null, lug || "<p class='nota'>Ninguno todavía.</p>", false) +
-        seccion("f-pens", "Lo que pensó", pens.length, li(pens, (p) => "<li>" + hora(p.t_min) + esc(p.texto) + "</li>", "Todavía nada (modelo apagado o sin respuestas)."), true) +
-        seccion("f-rel", "Relaciones", (f.relaciones || []).length, rel || "<p class='nota'>Todavía ninguna.</p>", false) +
+        grupo("Mente") +
+        (plan.length
+          ? "<div class='ficha-datos'><div>Se propone: <b>" + plan.map(esc).join(" · ") + "</b></div></div>"
+          : vivo ? "<div class='ficha-datos'><div class='suave'>No tiene un plan en curso ahora mismo.</div></div>" : "") +
+        seccion("f-pens", "Lo que pensó", pens.length,
+          sinPens ? porque(sinPens) : li(pens, (p) => "<li>" + hora(p.t_min) + esc(p.texto) + "</li>", ""), true) +
+        seccion("f-apr", "Lo que aprendió", apr.length,
+          sinApr ? porque(sinApr) : li(apr, (a) => "<li>" + hora(a.t_min) + esc(a.contenido) + "</li>", ""), true) +
+        seccion("f-hab", "Lo que aprendió por experiencia", null, habito, false) +
+        seccion("f-car", "Carácter (heredado y actual)", null, rasgos || "<p class='nota'>Sin datos de genoma.</p>", false) +
+        grupo("Relaciones") +
+        seccion("f-rel", "Vínculos", (f.relaciones || []).length, rel || "<p class='nota'>Todavía ninguno.</p>", true) +
+        grupo("Historia") +
         seccion("f-mem", "Recuerdos", mem.length, li(mem, (m) => "<li>" + hora(m.t_min) + esc(m.contenido) + (m.veces > 1 ? " <span class='suave'>(×" + m.veces + ")</span>" : "") + "</li>", "Todavía ninguno."), false) +
         seccion("f-evs", "Últimos sucesos", evs.length, li(evs, (e) => "<li>" + hora(e.t_min) + esc(e.texto) + "</li>", "Nada aún."), false) +
-        seccion("f-hab", "Lo que aprendió por experiencia", null, habito, false) +
-        seccion("f-car", "Carácter (heredado y actual)", null, rasgos || "<p class='nota'>Sin datos.</p>", false));
+        seccion("f-lug", "Lugares que recuerda", null, lug || "<p class='nota'>Ninguno todavía.</p>", false) +
+        "<div id='f-cognicion'></div>");
+      refrescarCognicion(nombre, id, seq);
 
       const bCurar = $("fc-btn-curar");
       if (bCurar) bCurar.onclick = () => enviar({ cmd: "curar", id: id });
@@ -399,6 +463,42 @@
   }
   // setInterval(refrescarFicha, 5000);  // Solo se consulta cuando el usuario hace clic o interactua
 
+  // ---- cognición remota: lo que el cerebro recuerda vive en Cognitive Engine, no en
+  // la base de este mundo. Se pide aparte para que la ficha aparezca sin esperar la red,
+  // y si no se puede preguntar se dice, no se muestra una lista vacía.
+  async function refrescarCognicion(nombre, id, seq) {
+    const caja = () => $("f-cognicion");
+    if (!caja()) return;
+    let c;
+    try {
+      const r = await fetch("/api/mundos/" + nombre + "/habitantes/" + id + "/cognicion");
+      if (!r.ok) return;
+      c = await r.json();
+    } catch (e) { return; }
+    if (seq !== V.fichaSeq || nombre !== V.nombre || id !== V.sel || !caja()) return;
+    if (!c.remoto) { caja().innerHTML = ""; return; }   // mundo con cerebro local: nada que traer
+    if (!c.disponible) {
+      caja().innerHTML = grupoHtml("Mente de este mundo") +
+        "<ul class='lista'><li class='vacia porque'>" + esc(c.motivo || "No se pudo consultar Cognitive Engine.") +
+        " Lo que recuerda sigue existiendo del otro lado; no se pudo preguntar ahora.</li></ul>";
+      return;
+    }
+    const filas = (d, campo) => (d && Array.isArray(d.items) ? d.items : Array.isArray(d) ? d : []);
+    const epi = filas(c.episodic), sem = filas(c.semantic), esp = filas(c.spatial), hab = filas(c.skills);
+    const texto = (o) => esc(o.content || o.summary || o.description || o.text || o.name || JSON.stringify(o).slice(0, 160));
+    const lista = (arr, vacio) => "<ul class='lista'>" +
+      (arr.map((o) => "<li>" + texto(o) + "</li>").join("") || "<li class='vacia'>" + vacio + "</li>") + "</ul>";
+    const meta = c.goal && (c.goal.goal_id || c.goal.id) ? c.goal : null;
+    caja().innerHTML = grupoHtml("Mente de este mundo") +
+      (meta ? "<div class='ficha-datos'><div>Lo que persigue ahora: <b>" +
+        esc(String(meta.goal_id || meta.id).replace("satisfy_", "")) + "</b></div></div>" : "") +
+      seccion("f-ce-epi", "Lo que le pasó", epi.length, lista(epi, "Todavía nada."), true) +
+      seccion("f-ce-sem", "Lo que sacó en limpio", sem.length, lista(sem, "Todavía nada."), false) +
+      seccion("f-ce-esp", "Lugares que tiene mapeados", esp.length, lista(esp, "Ninguno todavía."), false) +
+      seccion("f-ce-hab", "Lo que le sale mejor", hab.length, lista(hab, "Todavía nada."), false);
+  }
+  const grupoHtml = (t) => "<div class='grupo-ficha'>" + t + "</div>";
+
   // recetas (existentes e inventadas) y animales: se leen de la base cada tanto
   const NOM_PROP = {};  // se muestran tal cual vienen (flota, corta, enciende, teje, construye...)
   let _recetasOcupado = false;
@@ -412,7 +512,7 @@
       const sab = r.existentes.filter((e) => e.descubierta), nuevas = r.existentes.filter((e) => !e.descubierta);
       const nSabe = r.inventadas.length + sab.length;        // lo que esta gente sabe hacer, en la pestaña
       $("tab-n-recetas").textContent = nSabe ? String(nSabe) : "";
-      const formula = (e) => "<div class='formula'>" + e.ingredientes.map((i) => "<span class='chip'>" + esc(i) + "</span>").join("+") + "→<span class='chip prop'>" + esc(NOM_PROP[e.propiedad] || e.propiedad) + "</span></div>";
+      const formula = (e) => "<div class='formula'>" + e.ingredientes.map((i) => "<span class='chip-mat'>" + esc(i) + "</span>").join("+") + "→<span class='chip-mat prop'>" + esc(NOM_PROP[e.propiedad] || e.propiedad) + "</span></div>";
       const quien = (e) => e.por ? "<div class='quien'>" + esc(e.por) + " · " + textoHora(e.t_min) + " · la saben " + e.saben + "</div>" : "";
       const tarj = (e, cls) => "<div class='receta" + (cls ? " " + cls : "") + "'><b>" + esc(e.nombre) + "</b>" + formula(e) + quien(e) + "</div>";
       poner($("recetas"),
@@ -445,7 +545,6 @@
     try {
       const r = await (await fetch("/api/mundos/" + n + "/era")).json();
       if (n !== V.nombre) return;   // cambió el mundo: no actualizar la era vieja
-      $("era-barra").style.display = "block";
       $("era-nombre").textContent = "Era: " + r.era;
       $("era-fill").style.width = Math.round(r.progreso * 100) + "%";
       $("era-detalle").textContent = r.propiedades_descubiertas + " de " + r.propiedades_total + " propiedades descubiertas";
@@ -573,16 +672,16 @@
     }));
   }
   setInterval(() => { if (document.querySelector("#p-familias.visible")) pintarFamilias(); }, 4000);
-  function pestana(t) {
-    document.querySelectorAll("#tabs button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === t ? "true" : "false"));
-    document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("visible", p.id === "p-" + t));
-    try { localStorage.setItem("mv_tab", t); } catch (e) {}
-    if (t === "familias") pintarFamilias();
-    if (t === "recetas") refrescarRecetas();
+  // El caparazón (ui/shell.js) es dueño del riel y del cajón; acá sólo se reacciona
+  // a la pestaña que quedó visible para traer los datos que esa pestaña necesita.
+  if (window.Shell) {
+    window.Shell.alCambiarPestana = (t) => {
+      if (t === "familias") pintarFamilias();
+      if (t === "recetas") refrescarRecetas();
+      if (t === "eco") window.Shell.pintarEcosistema(V.estado);
+    };
+    if (window.Shell.pestana) window.Shell.alCambiarPestana(window.Shell.pestana);
   }
-  document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => pestana(b.dataset.tab)));
-  let tab0 = "gente"; try { tab0 = localStorage.getItem("mv_tab") || "gente"; } catch (e) {}
-  pestana(document.querySelector("#tabs [data-tab='" + tab0 + "']") ? tab0 : "gente");
   $("chk-seguir").addEventListener("change", (e) => { V.seguir = e.target.checked; if (V.pedirRender) V.pedirRender(); });
   // Capas que se leen al dibujar la escena (en vivo.js): al alternarlas hay que redibujar.
   ["chk-fauna", "chk-senderos", "chk-chunks"].forEach((id) => {
@@ -653,9 +752,22 @@
     const tx = o.x - caja.clientWidth / v.z / 2, ty = o.y - caja.clientHeight / v.z / 2;
     return Math.abs(v.x - tx) > 0.5 || Math.abs(v.y - ty) > 0.5;
   }
+  // Rectángulo visible en celdas, expandido por lo que ilumina o dibuja algo que está apenas
+  // afuera (el radio de luz de una fogata es metros, no celdas), más los píxeles de
+  // dispositivo por celda. `necesitaAnimacion` sólo cuenta lo que cae acá dentro: antes
+  // bastaba una fogata en cualquier rincón del mundo para dibujar a 60 Hz para siempre.
+  function vistaAnim() {
+    const b = base();
+    if (!b || !b.estado || !b.estado.vis) return null;   // antes del primer cuadro: sin recorte
+    const vis = b.estado.vis, z = (b.estado.vista && b.estado.vista.z) || 1;
+    const s = z * (window.devicePixelRatio || 1);
+    const tam = (V.meta && V.meta.tam_celda_m) || 50;
+    const m = Math.max(20 / s, 20 / tam);
+    return { x0: vis.x0 - m, y0: vis.y0 - m, x1: vis.x1 + m, y1: vis.y1 + m, s };
+  }
   const plan = window.RaceRender.crearPlanificador(
     (cb) => requestAnimationFrame(cb), dibujarSi,
-    () => window.RaceRender.necesitaAnimacion(V.estado, V.habs, V.efectos, seguirActivo()));
+    () => window.RaceRender.necesitaAnimacion(V.estado, V.habs, V.efectos, seguirActivo(), vistaAnim()));
   V.pedirRender = () => plan.pedir();
   document.addEventListener("visibilitychange", () => plan.setVisible(!document.hidden));
   plan.pedir();                                            // primer dibujo
