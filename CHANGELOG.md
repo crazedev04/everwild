@@ -11,6 +11,7 @@
 
 ### Arreglado
 - **`vivo.enviar` no preservaba `this` del llamador.** El wrapper forzaba `this = vivo` al reenviar a la original (`_enviarOrig.call(vivo, o)`). Ahora usa `this` del llamador (`_enviarOrig.call(this, o)`), consistente con `base.dibujar` (que ya usaba `.apply(this, arguments)`).
+- **`necesitaAnimacion` detenía el loop de render cuando nada animaba.** El predicado retornaba `false` una vez que los habitantes convergían a su posición objetivo (o no había fuego/efectos visibles), así que el planificador bajo demanda paraba el rAF y la escena se renderizaba a ~10 Hz (ritmo de los mensajes WS) en vez de a 60 Hz. En mundos grandes a zoom intermedio el descenso fue especialmente marcado (~5 FPS en `paca` 3072²). Ahora cualquier habitante visible mantiene el loop de render activo a 60 Hz, preservando el filtro de visibilidad para fuego, fogatas, efectos y antorchas. El loop se suspende solo cuando no hay habitantes ni elementos animados en pantalla. `ui/render-util.js`, `tests/js/render_util.test.cjs`, `tests/js/renderer.test.cjs`.
 - **Acceso de prueba `_test`**: `PerfMonitor._test` expone `instalarHooks`, `instalarWsHook`, `_estado` y `_reset` para probar los hooks reales sin duplicar lógica de producción.
 
 ### Pruebas
