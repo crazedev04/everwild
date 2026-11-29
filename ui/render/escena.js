@@ -310,14 +310,26 @@
       // noche: capa oscura con "agujeros" de luz en fuegos y personas
       const a = Math.max(0, Math.min(0.8, (1 - V.luz) * 0.85));
       if (a > 0.03) {
-        // la capa oscura tiene el tamaño de lo visible, no el del mundo
+        // La capa oscura se dimensiona en PÍXELES DE PANTALLA, no en celdas del mundo.
+        //
+        // Antes era `floor(vw) × floor(vh)`, o sea celdas visibles, y `vis` está acotado al
+        // mapa y no al viewport (`mapa.js`): en un mundo de 3072² a zoom bajo eso daba un
+        // canvas de 9,4 Mpx / 37,7 MB que se limpiaba y se rellenaba en CADA cuadro, para una
+        // escena nocturna que no se mueve. El costo quedaba invertido: barato de cerca, donde
+        // hace falta detalle, y carísimo de lejos, donde la luz apenas se distingue.
+        //
+        // En píxeles de dispositivo el techo es el tamaño de la pantalla (`vw * s` nunca
+        // supera el ancho del lienzo, porque `vis` ya está acotado al viewport), y de cerca la
+        // noche gana resolución en vez de estirarse: el blit pasa a ser 1:1.
         if (!V.oscuro) V.oscuro = document.createElement("canvas");
         // nunca 0×0: si el lienzo se está re-acomodando, drawImage con un canvas vacío tira InvalidStateError
-        const ow = Math.max(1, Math.floor(vw)), oh = Math.max(1, Math.floor(vh));
+        const ow = Math.max(1, Math.ceil(vw * s)), oh = Math.max(1, Math.ceil(vh * s));
         if (V.oscuro.width !== ow || V.oscuro.height !== oh) { V.oscuro.width = ow; V.oscuro.height = oh; }
         const o = V.oscuro.getContext("2d");
-        o.globalCompositeOperation = "source-over"; o.clearRect(0, 0, vw, vh);
-        o.fillStyle = "rgba(6,10,38," + a + ")"; o.fillRect(0, 0, vw, vh);
+        // celda del mundo -> píxel de la capa oscura
+        const oX = (x) => (x - vis.x0) * s, oY = (y) => (y - vis.y0) * s;
+        o.globalCompositeOperation = "source-over"; o.clearRect(0, 0, ow, oh);
+        o.fillStyle = "rgba(6,10,38," + a + ")"; o.fillRect(0, 0, ow, oh);
         o.globalCompositeOperation = "destination-out";
         if (!V._luzSprite) {
           const cL = document.createElement("canvas");
@@ -331,7 +343,7 @@
         }
         const hueco = (x, y, rad, fza) => {      // "agujero" de luz en la capa de noche con sprite pre-renderizado
           o.globalAlpha = fza;
-          o.drawImage(V._luzSprite, x - vis.x0 - rad, y - vis.y0 - rad, rad * 2, rad * 2);
+          o.drawImage(V._luzSprite, oX(x) - rad * s, oY(y) - rad * s, rad * 2 * s, rad * 2 * s);
           o.globalAlpha = 1.0;
         };
         // los radios de luz también en metros, si no a 5 m por celda una fogata alumbraba 45 metros
@@ -348,7 +360,7 @@
         for (const [x, y] of V.estado.refugios || []) {
           if (visible(x, y, rRef)) hueco(x, y, rRef, 0.3);   // la puerta tira un poco de luz
         }
-        for (const [x, y, inten] of fuego) { if (!visible(x, y, 2)) continue; o.fillStyle = "rgba(0,0,0," + (0.35 + 0.5 * inten / 255) + ")"; o.fillRect(x - 1 - vis.x0, y - 1 - vis.y0, 3, 3); }
+        for (const [x, y, inten] of fuego) { if (!visible(x, y, 2)) continue; o.fillStyle = "rgba(0,0,0," + (0.35 + 0.5 * inten / 255) + ")"; o.fillRect(oX(x - 1), oY(y - 1), 3 * s, 3 * s); }
         if (!V._sombraHab) {
           const cS = document.createElement("canvas");
           cS.width = 16; cS.height = 16;
@@ -360,9 +372,12 @@
         }
         for (const hb of Object.values(V.habs)) {
           if (!hb.d.vivo || !visible(hb.x, hb.y, 5)) continue;
-          o.drawImage(V._sombraHab, hb.x - vis.x0 - 4, hb.y - vis.y0 - 4, 8, 8);
+          o.drawImage(V._sombraHab, oX(hb.x) - 4 * s, oY(hb.y) - 4 * s, 8 * s, 8 * s);
         }
-        ctx.imageSmoothingEnabled = true; ctx.drawImage(V.oscuro, vis.x0, vis.y0, ow, oh);
+        // fuente en píxeles de la capa, destino en celdas del mundo: con el transform puesto
+        // es exactamente 1:1, así que no hay que suavizar nada.
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(V.oscuro, 0, 0, vw * s, vh * s, vis.x0, vis.y0, vw, vh);
         // brillo cálido alrededor del fuego
         ctx.globalCompositeOperation = "lighter";
         for (const [x, y, inten] of fuego) { if (!visible(x, y, 2)) continue; ctx.fillStyle = "rgba(255,120,30," + (0.05 * inten / 255) + ")"; ctx.fillRect(x - 1, y - 1, 3, 3); }
