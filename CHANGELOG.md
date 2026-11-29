@@ -1,5 +1,10 @@
 # Registro de cambios — Mundo Vivo
 
+## Sin publicar — Monitor de rendimiento de desarrollo (F3)
+
+### Nuevo
+- **Monitor de rendimiento del visor**: overlay activable/desactivable con `F3` que muestra FPS, frame time del último frame y p95/p99, tiempo de render de `dibujar()`, intervalo de ticks (tiempo real entre mensajes `estado`), mensajes WebSocket entrantes/salientes y bytes, zoom, resolución del canvas y DPR, y conteo de elementos (habitantes) visibles dentro del viewport. Incluye gráfico temporal de FPS de los últimos 60 s (canvas 2D), botón de reinicio y exportación de métricas a JSON. Hooks no invasivos sobre `base().dibujar`, `vivo.enviar` y `vivo.ws.onmessage`; mide continuamente con `performance.now()` y buffers circulares (overhead despreciable), y la UI solo consume cuando está visible. `ui/perf-monitor.js`, cargado desde `ui/index.html`.
+
 ## Sin publicar — Escalón 1 del estudio de rendimiento
 
 Primer escalón de `docs/ESTUDIO_ARQUITECTURA_RENDIMIENTO.md`: lo que cuesta poco y se nota mucho.
