@@ -752,9 +752,22 @@
     const tx = o.x - caja.clientWidth / v.z / 2, ty = o.y - caja.clientHeight / v.z / 2;
     return Math.abs(v.x - tx) > 0.5 || Math.abs(v.y - ty) > 0.5;
   }
+  // Rectángulo visible en celdas, expandido por lo que ilumina o dibuja algo que está apenas
+  // afuera (el radio de luz de una fogata es metros, no celdas), más los píxeles de
+  // dispositivo por celda. `necesitaAnimacion` sólo cuenta lo que cae acá dentro: antes
+  // bastaba una fogata en cualquier rincón del mundo para dibujar a 60 Hz para siempre.
+  function vistaAnim() {
+    const b = base();
+    if (!b || !b.estado || !b.estado.vis) return null;   // antes del primer cuadro: sin recorte
+    const vis = b.estado.vis, z = (b.estado.vista && b.estado.vista.z) || 1;
+    const s = z * (window.devicePixelRatio || 1);
+    const tam = (V.meta && V.meta.tam_celda_m) || 50;
+    const m = Math.max(20 / s, 20 / tam);
+    return { x0: vis.x0 - m, y0: vis.y0 - m, x1: vis.x1 + m, y1: vis.y1 + m, s };
+  }
   const plan = window.RaceRender.crearPlanificador(
     (cb) => requestAnimationFrame(cb), dibujarSi,
-    () => window.RaceRender.necesitaAnimacion(V.estado, V.habs, V.efectos, seguirActivo()));
+    () => window.RaceRender.necesitaAnimacion(V.estado, V.habs, V.efectos, seguirActivo(), vistaAnim()));
   V.pedirRender = () => plan.pedir();
   document.addEventListener("visibilitychange", () => plan.setVisible(!document.hidden));
   plan.pedir();                                            // primer dibujo

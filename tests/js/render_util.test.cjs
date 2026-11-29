@@ -29,6 +29,57 @@ test("necesitaAnimacion es conservador ante estado ausente", () => {
   assert.strictEqual(necesitaAnimacion(null, {}, [], false), false);
 });
 
+// --- Escalón 1 / S2: el predicado se acota a lo que está a la vista -----------------
+// Antes bastaba UNA fogata en cualquier rincón del mundo para encadenar 60 cuadros por
+// segundo para siempre, con la cámara quieta y nada vivo en pantalla. El rectángulo visible
+// lo manda el llamador ya expandido (conoce `s` y `tam_celda_m`); acá sólo hay geometría.
+
+const VISTA = { x0: 0, y0: 0, x1: 100, y1: 100, s: 1 };
+
+test("S2: fuego y fogatas fuera de la vista no piden animación", () => {
+  assert.strictEqual(necesitaAnimacion({ fogatas: [[500, 500, 1]] }, {}, [], false, VISTA), false);
+  assert.strictEqual(necesitaAnimacion({ fuego: [[500, 500, 200]] }, {}, [], false, VISTA), false);
+});
+
+test("S2: fuego y fogatas dentro de la vista siguen pidiendo animación", () => {
+  assert.strictEqual(necesitaAnimacion({ fogatas: [[50, 50, 1]] }, {}, [], false, VISTA), true);
+  assert.strictEqual(necesitaAnimacion({ fuego: [[50, 50, 200]] }, {}, [], false, VISTA), true);
+});
+
+test("S2: antorchas y efectos también se acotan a la vista", () => {
+  const lejos = { 1: { x: 500, y: 500, d: { x: 500, y: 500, vivo: true, antorcha: true } } };
+  const cerca = { 1: { x: 50, y: 50, d: { x: 50, y: 50, vivo: true, antorcha: true } } };
+  assert.strictEqual(necesitaAnimacion({}, lejos, [], false, VISTA), false);
+  assert.strictEqual(necesitaAnimacion({}, cerca, [], false, VISTA), true);
+  assert.strictEqual(necesitaAnimacion({}, {}, [{ tipo: "rayo", x: 500, y: 500 }], false, VISTA), false);
+  assert.strictEqual(necesitaAnimacion({}, {}, [{ tipo: "rayo", x: 50, y: 50 }], false, VISTA), true);
+});
+
+test("S2: un efecto sin posición no se descarta (no se adivina)", () => {
+  assert.strictEqual(necesitaAnimacion({}, {}, [{ tipo: "habla" }], false, VISTA), true);
+});
+
+test("S2: movimiento por debajo de medio píxel de pantalla no pide cuadro", () => {
+  // s = 1 px por celda: 0,2 celdas son 0,2 px, invisibles. 3 celdas sí se ven.
+  const micro = { 1: { x: 50, y: 50, d: { x: 50.2, y: 50, vivo: true } } };
+  const real = { 1: { x: 50, y: 50, d: { x: 53, y: 50, vivo: true } } };
+  assert.strictEqual(necesitaAnimacion({}, micro, [], false, VISTA), false);
+  assert.strictEqual(necesitaAnimacion({}, real, [], false, VISTA), true);
+  // con mucho zoom el mismo movimiento micro SÍ se ve (s = 40 px por celda)
+  const cerca = { x0: 0, y0: 0, x1: 100, y1: 100, s: 40 };
+  assert.strictEqual(necesitaAnimacion({}, micro, [], false, cerca), true);
+});
+
+test("S2: seguir a alguien manda por encima de la vista", () => {
+  assert.strictEqual(necesitaAnimacion({ fogatas: [] }, {}, [], true, VISTA), true);
+});
+
+test("S2: sin dato de vista el comportamiento no cambia (compatibilidad)", () => {
+  assert.strictEqual(necesitaAnimacion({ fogatas: [[500, 500, 1]] }, {}, [], false), true);
+  const micro = { 1: { x: 50, y: 50, d: { x: 50.2, y: 50, vivo: true } } };
+  assert.strictEqual(necesitaAnimacion({}, micro, [], false), true);
+});
+
 test("planificador: no agenda dos frames por pedido (sin bucles duplicados)", () => {
   let raf = 0, pedido = 0;
   const plan = crearPlanificador((cb) => { pedido++; raf = cb; return pedido; }, () => {}, () => false);

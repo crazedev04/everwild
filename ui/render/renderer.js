@@ -52,7 +52,21 @@
       if (!wv) return false;
       return RaceRender.necesitaAnimacion(
         { fuego: wv.fuego, fogatas: wv.fogatas },
-        comoHabs(wv.habitantes), wv.efectos || [], false);
+        comoHabs(wv.habitantes), wv.efectos || [], false, vistaAnim());
+    }
+
+    // Rectángulo visible en celdas (igual que `dibujar`), expandido por lo que ilumina o
+    // dibuja algo apenas afuera, más los píxeles de dispositivo por celda. Sólo lo que cae
+    // acá dentro justifica encadenar otro cuadro.
+    function vistaAnim() {
+      if (!wv || !wv.meta || !(cam.z > 0)) return null;
+      var dpr = viewport.dpr || 1, s = cam.z * dpr;
+      var x0 = Math.max(0, Math.floor(cam.x)), y0 = Math.max(0, Math.floor(cam.y));
+      var x1 = Math.min(wv.meta.ancho, Math.ceil(cam.x + viewport.w / cam.z));
+      var y1 = Math.min(wv.meta.alto, Math.ceil(cam.y + viewport.h / cam.z));
+      var tam = wv.meta.tam_celda_m || 50;
+      var m = Math.max(20 / s, 20 / tam);
+      return { x0: x0 - m, y0: y0 - m, x1: x1 + m, y1: y1 + m, s: s };
     }
 
     // habitantes WorldView (array) -> forma que espera necesitaAnimacion (mapa id->{x,y,d})
