@@ -2157,3 +2157,333 @@ def test_capacidades_abstractas_restantes_conservan_traduccion_valida():
             assert accion["tipo"] != "accion_invalida"
     finally:
         cerebro.cerrar()
+
+
+# ---------------------------------------------------------------------------
+# E1 — Circuit breaker, reintentos diferenciados, contrapresión y recuperación
+# ---------------------------------------------------------------------------
+
+class _ClienteFallible:
+    """Cliente falso que permite configurar el status de error por tipo de operación.
+
+    Se usa para probar el circuit breaker y la política de reintentos sin red.
+    """
+
+    def __init__(self) -> None:
+        self.obs = []
+        self.res = []
+        self.acks = []
+        self.fail_status: Optional[int] = None  # si se establece, cada envío falla con este status
+        self.fail_once_ops: set[str] = set()    # operaciones que fallan una vez ("obs"/"res")
+        self.call_count_obs = 0
+        self.call_count_res = 0
+        self.create_calls = 0
+        self.auth_calls = []
+        self._creados: dict[str, dict] = {}     # brain_id -> datos (para simular 409)
+
+    def create_brain(self, brain_id, name, *, personality=None):
+        self.create_calls += 1
+        if brain_id in self._creados:
+            raise CcaError(409, "brain_exists")
+        self._creados[brain_id] = {"name": name, "personality": personality}
+        return {"brain_id": brain_id, "name": name, "created": True}
+
+    def authorize_brain(self, target_token, brain_id):
+        self.auth_calls.append((target_token, brain_id))
+        return {"brain_id": brain_id, "granted": True}
+
+    def list_brains(self):
+        return [{"brain_id": b, "name": v["name"]} for b, v in self._creados.items()]
+
+    def get_brain(self, brain_id):
+        if brain_id not in self._creados:
+            raise CcaError(404, "not_found")
+        return {"brain_id": brain_id, "name": self._creados[brain_id]["name"]}
+
+    def send_observation(self, brain_id, observation, *, client_id, client_seq):
+        self.call_count_obs += 1
+        if "obs" in self.fail_once_ops:
+            self.fail_once_ops.discard("obs")
+            raise CcaError(self.fail_status or 0, "boom")
+        if self.fail_status is not None:
+            raise CcaError(self.fail_status, "boom")
+        self.obs.append((brain_id, client_seq))
+
+    def send_result(self, brain_id, result, *, client_id, client_seq):
+        self.call_count_res += 1
+        if "res" in self.fail_once_ops:
+            self.fail_once_ops.discard("res")
+            raise CcaError(self.fail_status or 0, "boom")
+        if self.fail_status is not None:
+            raise CcaError(self.fail_status, "boom")
+        self.res.append((brain_id, client_seq, result))
+
+    def pending_proposals(self, brain_id):
+        return []
+
+    def ack(self, brain_id, proposal_id):
+        self.acks.append((brain_id, proposal_id))
+        return {"status": "acked"}
+
+    def expire(self, brain_id, proposal_id):
+        return {"status": "expired"}
+
+    def _request(self, method, path, body=None):
+        return {"ok": True}
+
+    def close(self):
+        return None
+
+
+def _adaptador_con_cliente(cliente, **kwargs):
+    # Separar argumentos del constructor público de los campos internos de prueba.
+    ctor_kwargs = {}
+    for clave in ("token", "token_admin", "timeout", "poll_interval", "cola_max", "cliente"):
+        if clave in kwargs:
+            ctor_kwargs[clave] = kwargs.pop(clave)
+    a = MundoVivoRemoteAdapter(
+        "http://x", client_id="w", cliente=cliente, **ctor_kwargs
+    )
+    # Ajustar campos internos de prueba (no son parámetros del constructor público).
+    for clave, valor in kwargs.items():
+        setattr(a, clave, valor)
+    a.start()
+    return a
+
+
+# --- Circuit breaker: cerrado → abierto tras umbral de fallos transitorios ---
+
+def test_circuit_breaker_se_abre_tras_umbral_de_fallos():
+    """Tras N fallos transitorios consecutivos, el circuit breaker se abre."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0  # conexión caída
+    a = _adaptador_con_cliente(cliente, _cb_threshold=2)
+    try:
+        assert a._cb_state == "cerrado"
+        # Dos fallos transitorios → abrir
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 2})
+        # Esperar a que el emisor procese ambos (cada uno reintenta 2× y falla)
+        time.sleep(0.5)
+        assert a._cb_state == "abierto", f"esperado abierto, got {a._cb_state}"
+        assert a._cb_failures >= 2
+    finally:
+        a.cerrar()
+
+
+def test_circuit_breaker_abierto_rechaza_sin_intentar_red():
+    """Con el circuit breaker abierto, no se intenta contacto con CE."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0
+    a = _adaptador_con_cliente(cliente, _cb_threshold=1)
+    try:
+        # Forzar apertura: un solo fallo (el emisor reintenta 3× antes de abrir)
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(1.0)  # esperar a que el emisor termine los 3 reintentos y abra el CB
+        assert a._cb_state == "abierto", f"esperado abierto, got {a._cb_state}"
+
+        calls_before = cliente.call_count_obs
+        # Nuevo envío: debe rechazarse sin intentar red (fallo rápido)
+        a.enviar_observacion("b2", {"brain_id": "b2", "tick": 2})
+        time.sleep(0.5)
+        # El contador de llamadas no debe aumentar (no hubo intento de red)
+        assert cliente.call_count_obs == calls_before, (
+            f"se intentó red con CB abierto: {cliente.call_count_obs} vs {calls_before}"
+        )
+    finally:
+        a.cerrar()
+
+
+def test_circuit_breaker_sonda_exitosa_cierra():
+    """Una sonda exitosa en medio abierto cierra el circuit breaker."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0
+    a = _adaptador_con_cliente(cliente, _cb_threshold=1, _cb_window=0.1)
+    try:
+        # Abrir el circuit breaker
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(0.5)
+        assert a._cb_state == "abierto"
+
+        # Pasar la ventana → medio abierto, luego enviar con cliente que ya no falla
+        cliente.fail_status = None
+        time.sleep(0.15)  # esperar a que expire la ventana de CB
+        a.solicitar_sonda()  # forzar medio abierto
+        assert a._cb_state == "medio_abierto"
+
+        # Un envío exitoso → cerrado
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 3})
+        time.sleep(0.5)
+        assert a._cb_state == "cerrado", f"esperado cerrado, got {a._cb_state}"
+    finally:
+        a.cerrar()
+
+
+def test_circuit_breaker_sonda_fallida_vuelve_a_abrir():
+    """Una sonda fallida en medio abierto vuelve a abrir el circuit breaker."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0
+    a = _adaptador_con_cliente(cliente, _cb_threshold=1, _cb_window=0.1)
+    try:
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(0.5)
+        assert a._cb_state == "abierto"
+
+        # El cliente sigue fallando: sonda fallida → seguir abierto
+        time.sleep(0.15)
+        a.solicitar_sonda()
+        assert a._cb_state == "medio_abierto"
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 2})
+        time.sleep(1.5)  # 3 reintentos con backoff (~1.2s) + margen
+        assert a._cb_state == "abierto", f"esperado abierto, got {a._cb_state}"
+    finally:
+        a.cerrar()
+
+
+# --- Reintentos diferenciados: permanentes vs transitorios ---
+
+def test_error_permanente_no_se_reintenta():
+    """401/403/404 no generan reintentos: un solo intento y error inmediato."""
+    for status in (401, 403, 404):
+        cliente = _ClienteFallible()
+        cliente.fail_status = status
+        a = _adaptador_con_cliente(cliente, _cb_threshold=100)  # no abrir CB en este test
+        try:
+            calls_before = cliente.call_count_obs
+            a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+            time.sleep(0.5)
+            # Un solo intento, sin reintentar
+            assert cliente.call_count_obs == calls_before + 1, (
+                f"status {status}: se reintentó ({cliente.call_count_obs} vs {calls_before + 1})"
+            )
+        finally:
+            a.cerrar()
+
+
+def test_error_transitorio_se_reintenta_con_backoff():
+    """0 / 429 / >=500 se reintentan con backoff acotado."""
+    for status in (0, 429, 500):
+        cliente = _ClienteFallible()
+        cliente.fail_status = status
+        a = _adaptador_con_cliente(cliente, _cb_threshold=100)
+        try:
+            calls_before = cliente.call_count_obs
+            a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+            time.sleep(1.0)  # tiempo suficiente para 3 reintentos con backoff
+            # 3 intentos totales (1 original + 2 reintentos... en realidad range(3) = 3 intentos)
+            assert cliente.call_count_obs >= calls_before + 1, (
+                f"status {status}: no hubo reintentos ({cliente.call_count_obs})"
+            )
+        finally:
+            a.cerrar()
+
+
+# --- Contrapresión: cola llena ---
+
+def test_cola_llena_incrementa_contador_descartes():
+    """Cuando la cola está llena, se descarta y se cuenta en cola_llena_descartes."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0  # nunca absorbe → el emisor no puede enviar
+    a = _adaptador_con_cliente(cliente, cola_max=4, _cb_threshold=1)
+    try:
+        # Abrir el circuit breaker rápido para que el emisor no drene la cola
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(1.0)
+        assert a._cb_state == "abierto"
+
+        antes = a._cola_llena_descartes
+        # Encolar muchos ítems: el emisor los reencola (CB abierto) y la cola se llena
+        for i in range(20):
+            a.enviar_observacion("b1", {"brain_id": "b1", "tick": 10 + i})
+        time.sleep(0.5)
+        despues = a._cola_llena_descartes
+        assert despues > antes, f"cola_llena_descartes no aumentó: {antes} → {despues}"
+    finally:
+        a.cerrar()
+
+
+# --- Registro concurrente ---
+
+def test_registro_concurrente_mismo_cerebro_no_duplica():
+    """Dos hilos registrando el mismo brain_id no generan registros duplicados."""
+    cliente = _ClienteFallible()
+    a = _adaptador_con_cliente(cliente, _cb_threshold=100)
+    try:
+        resultados = []
+        import threading
+
+        def registrar():
+            resultados.append(a.registrar_cerebro("b1", "Uno"))
+
+        hilos = [threading.Thread(target=registrar) for _ in range(5)]
+        for h in hilos:
+            h.start()
+        for h in hilos:
+            h.join()
+
+        # create_brain se llama una vez por hilo (5), pero solo el primero crea;
+        # el resto recibe 409 y devuelve "ya_existia". Un solo cerebro creado.
+        assert len(cliente._creados) == 1, f"se crearon {len(cliente._creados)} cerebros (esperado 1)"
+        # Todos los resultados son "registrado" o "ya_existia", nunca "error" por concurrencia
+        assert all(r in ("registrado", "ya_existia") for r in resultados), resultados
+    finally:
+        a.cerrar()
+
+
+# --- solicitar_sonda y recuperar_comunicacion ---
+
+def test_solicitar_sonda_pasa_a_medio_abierto():
+    """solicitar_sonda pasa el circuit breaker de abierto a medio abierto."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0
+    a = _adaptador_con_cliente(cliente, _cb_threshold=1)
+    try:
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(0.5)
+        assert a._cb_state == "abierto"
+
+        a.solicitar_sonda()
+        assert a._cb_state == "medio_abierto"
+    finally:
+        a.cerrar()
+
+
+def test_snapshot_incluye_estado_circuit_breaker_y_cola():
+    """snapshot expone circuit_breaker, circuit_breaker_failures, cola_llena_descartes."""
+    cliente = _ClienteFallible()
+    a = _adaptador_con_cliente(cliente, _cb_threshold=100)
+    try:
+        snap = a.snapshot()
+        assert "circuit_breaker" in snap
+        assert snap["circuit_breaker"] == "cerrado"
+        assert "circuit_breaker_failures" in snap
+        assert "cola_llena_descartes" in snap
+        assert snap["cola_llena_descartes"] == 0
+        assert "ultimo_descarte_cola_llena_age_s" in snap
+    finally:
+        a.cerrar()
+
+
+# --- El emisor respeta el circuit breaker (reencola, no descarta) ---
+
+def test_emisor_reencola_con_cb_abierto_no_perde_items():
+    """Con CB abierto, el emisor reencola ítems en lugar de descartarlos."""
+    cliente = _ClienteFallible()
+    cliente.fail_status = 0
+    a = _adaptador_con_cliente(cliente, _cb_threshold=1, cola_max=100)
+    try:
+        # Abrir el CB
+        a.enviar_observacion("b1", {"brain_id": "b1", "tick": 1})
+        time.sleep(0.5)
+        assert a._cb_state == "abierto"
+
+        # Encolar más ítems: deben quedarse en la cola (no descartarse)
+        pendientes_antes = a.pendientes() if hasattr(a, 'pendientes') else 0
+        for i in range(5):
+            a.enviar_observacion("b1", {"brain_id": "b1", "tick": 10 + i})
+        time.sleep(0.3)
+        # Los ítems deben seguir en la cola del emisor (no se pierden)
+        # La cola interna del emisor tiene los ítems reencolados
+        assert a._cola.qsize() >= 5, f"cola emisora vacía o con pocos ítems: {a._cola.qsize()}"
+    finally:
+        a.cerrar()

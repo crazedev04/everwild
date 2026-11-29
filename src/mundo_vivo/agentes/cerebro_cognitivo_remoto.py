@@ -667,6 +667,15 @@ class CerebroCognitivoRemoto(CerebroCognitivo):
         )
         return snap
 
+    def recuperar_comunicacion(self) -> None:
+        """Intenta recuperar la comunicación con CE.
+
+        Es llamado por el heartbeat cuando detecta `comunicacion_obsoleta`:
+        acelera el circuit breaker a medio abierto para que el emisor probe
+        si CE volvió a estar disponible.
+        """
+        self._adapter.recuperar_comunicacion()
+
     def cerrar(self) -> None:
         self._adapter.cerrar()
 

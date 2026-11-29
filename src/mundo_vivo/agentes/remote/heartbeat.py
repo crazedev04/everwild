@@ -22,7 +22,7 @@ import json
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 
 logger = logging.getLogger("mundo_vivo.heartbeat")
 
@@ -46,6 +46,9 @@ class RemoteHeartbeat:
         self.stale_comm_after_s = float(stale_comm_after_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Cooldown para recuperación automática: no saturar a CE con sondas.
+        self._ultima_recuperacion: Optional[float] = None
+        self._recuperacion_cooldown_s: float = 30.0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -116,3 +119,19 @@ class RemoteHeartbeat:
             return
         level = logging.INFO if record.get("comm_healthy") else logging.WARNING
         logger.log(level, "heartbeat %s", json.dumps(record, default=str, ensure_ascii=False))
+
+        # Recuperación automática: si la comunicación está obsoleta (CE no responde),
+        # solicitar una sonda al circuit breaker para probar si volvió. Con cooldown
+        # para no saturar a CE con solicitudes repetidas.
+        if not record.get("comm_healthy") and record.get("comm_reason") == "comunicacion_obsoleta":
+            ahora = time.time()
+            if (
+                self._ultima_recuperacion is None
+                or ahora - self._ultima_recuperacion >= self._recuperacion_cooldown_s
+            ):
+                self._ultima_recuperacion = ahora
+                try:
+                    if hasattr(self.brain, "recuperar_comunicacion"):
+                        self.brain.recuperar_comunicacion()
+                except Exception:  # noqa: BLE001 - el heartbeat no debe morir por recuperación
+                    logger.debug("heartbeat recuperación de comunicación falló", exc_info=True)

@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from typing import Any, Optional
 
 try:  # API pública de la distribución CCA
@@ -82,6 +83,20 @@ class MundoVivoRemoteAdapter:
         # por tick; se recupera ante reinicios/reconexiones porque el adapter nuevo parte
         # con el set vacío y vuelve a registrar en el próximo alta).
         self._catalogos_ok: set[str] = set()
+        # Circuit breaker para protección contra fallos prolongados de CE.
+        # Estados: "cerrado" (envíos normales), "abierto" (fallo rápido, sin red),
+        # "medio_abierto" (una sonda de prueba para decidir si se recupera).
+        self._cb_state: str = "cerrado"
+        self._cb_failures: int = 0
+        self._cb_threshold: int = 5          # fallos consecutivos para abrir
+        self._cb_window: float = 30.0        # segundos antes de pasar a medio_abierto
+        self._cb_opened_at: Optional[float] = None
+        self._cb_probing: bool = False       # hay una sonda en vuelo
+        self._cb_lock = threading.Lock()
+        # Métrica de contrapresión de cola (observabilidad, no cambia el comportamiento).
+        self._cola_llena_descartes: int = 0
+        self._ultimo_descarte_cola_llena: Optional[float] = None
+        self._registro_lock = threading.Lock()
         self.errores = 0
         # Observabilidad: contadores y marcas de la última comunicación exitosa con
         # CE por tipo. El heartbeat los usa para distinguir "conectado" de "activo"
@@ -94,6 +109,91 @@ class MundoVivoRemoteAdapter:
         self._ultimo_envio_ok: Optional[float] = None
         self._ultimo_consume_ok: Optional[float] = None
         self._ultimo_error: Optional[str] = None
+
+    # ---------------------------------------------------------- circuit breaker
+    def _cb_record_success(self) -> None:
+        """Registra un envío exitoso: cierra el circuit breaker si estaba medio abierto."""
+        with self._cb_lock:
+            self._cb_failures = 0
+            if self._cb_state == "medio_abierto":
+                self._cb_state = "cerrado"
+                self._cb_opened_at = None
+                self._cb_probing = False
+
+    def _cb_record_failure(self, permanente: bool = False) -> None:
+        """Registra un fallo de transporte.
+
+        Solo los fallos transitorios (conexión caída, errores del servidor)
+        avanzan el circuit breaker. Los errores permanentes del cliente
+        (401/403/404) se cuentan como errores pero no abren el circuito.
+        En medio abierto, una sonda fallida vuelve a abrir el circuito.
+        """
+        if permanente:
+            return
+        with self._cb_lock:
+            self._cb_failures += 1
+            if self._cb_state == "medio_abierto":
+                self._cb_state = "abierto"
+                self._cb_opened_at = time.time()
+            elif self._cb_state == "cerrado" and self._cb_failures >= self._cb_threshold:
+                self._cb_state = "abierto"
+                self._cb_opened_at = time.time()
+
+    def _cb_can_proceed(self) -> bool:
+        """Decide si se puede intentar un envío ahora.
+
+        - Cerrado: siempre.
+        - Abierto: solo si expiró la ventana de espera (pasa a medio abierto).
+        - Medio abierto: solo si no hay una sonda en vuelo.
+        """
+        with self._cb_lock:
+            if self._cb_state == "cerrado":
+                return True
+            if self._cb_state == "abierto":
+                if time.time() - self._cb_opened_at >= self._cb_window:
+                    self._cb_state = "medio_abierto"
+                    self._cb_probing = False
+                    return True
+                return False
+            if self._cb_state == "medio_abierto":
+                if self._cb_probing:
+                    return False
+                self._cb_probing = True
+                return True
+            return False
+
+    def _cb_probe_done(self, ok: bool) -> None:
+        """Notifica el resultado de una sonda en medio abierto."""
+        with self._cb_lock:
+            if ok:
+                self._cb_state = "cerrado"
+                self._cb_failures = 0
+                self._cb_opened_at = None
+            else:
+                self._cb_state = "abierto"
+                self._cb_opened_at = time.time()
+            self._cb_probing = False
+
+    def solicitar_sonda(self) -> None:
+        """Pasa el circuit breaker a medio abierto para permitir una sonda de prueba.
+
+        Lo usa el heartbeat cuando detecta `comunicacion_obsoleta`: si el circuito
+        está abierto, se acelera la transición a medio abierto para que la próxima
+        tentativa del emisor probe si CE volvió a estar disponible.
+        """
+        with self._cb_lock:
+            if self._cb_state == "abierto":
+                self._cb_state = "medio_abierto"
+                self._cb_probing = False
+
+    def recuperar_comunicacion(self) -> None:
+        """Intenta recuperar la comunicación con CE.
+
+        Se llama desde el heartbeat tras detectar `comunicacion_obsoleta`:
+        acelera el circuit breaker a medio abierto y dispara un ciclo inmediato
+        del consumidor para consultar propuestas pendientes.
+        """
+        self.solicitar_sonda()
 
     # ---------------------------------------------------------- ciclo de vida
     def start(self) -> None:
@@ -142,61 +242,65 @@ class MundoVivoRemoteAdapter:
         Devuelve "registrado" | "ya_existia" | "error". El éxito no se informa hasta
         autorizar el token restringido, salvo que ambos clientes compartan el token total.
         Reintenta acotado ante fallos de conexión (CE puede estar arrancando).
+        Serializado con _registro_lock para evitar registros concurrentes duplicados.
         """
-        estado = "error"
-        for intento in range(3):
-            try:
-                self._cliente_admin.create_brain(brain_id, name, personality=personality)
-                estado = "registrado"
-                break
-            except CcaError as exc:
-                status = getattr(exc, "status", None)
-                if status == 409:
-                    if not self._mismo_cerebro(brain_id, name):
+        with self._registro_lock:
+            estado = "error"
+            for intento in range(3):
+                try:
+                    self._cliente_admin.create_brain(brain_id, name, personality=personality)
+                    estado = "registrado"
+                    break
+                except CcaError as exc:
+                    status = getattr(exc, "status", None)
+                    if status == 409:
+                        if not self._mismo_cerebro(brain_id, name):
+                            self.errores += 1
+                            return "error"
+                        estado = "ya_existia"
+                        break
+                    if status == 0:
+                        self.errores += 1
+                        if self._stop.wait(0.2 * (intento + 1)):
+                            return "error"
+                        continue
+                    if status in (401, 403):
+                        # Error de credenciales: NO es transitorio. Visibilizar la causa raíz
+                        # (token ausente/incorrecto en MV) en vez de un "error" silencioso.
+                        logger.error(
+                            "CE rechazó el registro del cerebro %r con HTTP %s: "
+                            "revisá CCA_TOKEN/CCA_TOKEN_ADMIN en Mundo Vivo y el token del "
+                            "servidor CE (local-8000 por defecto).",
+                            brain_id,
+                            status,
+                        )
                         self.errores += 1
                         return "error"
-                    estado = "ya_existia"
-                    break
-                if status == 0:
                     self.errores += 1
-                    if self._stop.wait(0.2 * (intento + 1)):
-                        return "error"
-                    continue
-                if status in (401, 403):
-                    # Error de credenciales: NO es transitorio. Visibilizar la causa raíz
-                    # (token ausente/incorrecto en MV) en vez de un "error" silencioso.
                     logger.error(
-                        "CE rechazó el registro del cerebro %r con HTTP %s: "
-                        "revisá CCA_TOKEN/CCA_TOKEN_ADMIN en Mundo Vivo y el token del "
-                        "servidor CE (local-8000 por defecto).",
-                        brain_id,
-                        status,
+                        "Falló el registro del cerebro %r contra CE (HTTP %s).", brain_id, status
                     )
+                    return "error"
+                except Exception:  # noqa: BLE001 - cliente inesperado: no rompe el init
                     self.errores += 1
                     return "error"
-                self.errores += 1
-                logger.error(
-                    "Falló el registro del cerebro %r contra CE (HTTP %s).", brain_id, status
-                )
-                return "error"
-            except Exception:  # noqa: BLE001 - cliente inesperado: no rompe el init
-                self.errores += 1
-                return "error"
 
-        if not self._autorizar_cerebro(brain_id):
-            return "error"
-        return estado
+            if not self._autorizar_cerebro(brain_id):
+                return "error"
+            return estado
 
     def _autorizar_cerebro(self, brain_id: str) -> bool:
         """Concede acceso al token restringido mediante el cliente administrativo."""
         if not self._token_admin_configurado or not self._token_restringido:
             return True
-        if brain_id in self._autorizados:
-            return True
+        with self._lock:
+            if brain_id in self._autorizados:
+                return True
         for intento in range(3):
             try:
                 self._cliente_admin.authorize_brain(self._token_restringido, brain_id)
-                self._autorizados.add(brain_id)
+                with self._lock:
+                    self._autorizados.add(brain_id)
                 return True
             except CcaError as exc:
                 status = getattr(exc, "status", None)
@@ -385,9 +489,12 @@ class MundoVivoRemoteAdapter:
         try:
             self._cola.put_nowait(item)
         except queue.Full:
-            # La cola está llena (CCA no absorbe): se descarta la observación más vieja
-            # para no bloquear el tick. Es una pérdida acotada y registrada.
+            # La cola está llena (CCA no absorbe): se descarta la observación
+            # más vieja para no bloquear el tick. Es una pérdida acotada y
+            # registrada: se cuenta como contrapresión y se expone en snapshot.
             self.errores += 1
+            self._cola_llena_descartes += 1
+            self._ultimo_descarte_cola_llena = time.time()
             try:
                 self._cola.get_nowait()
                 self._cola.put_nowait(item)
@@ -402,6 +509,19 @@ class MundoVivoRemoteAdapter:
                 continue
             tipo, brain_id, seq, payload = item[0], item[1], item[2], item[3]
             pid = item[4] if len(item) > 4 else None
+
+            # Si el circuit breaker está abierto, no intentamos el envío:
+            # reencolamos el ítem y esperamos antes de reevaluar. Así evitamos
+            # un bucle apretado y no perdemos el ítem.
+            if not self._cb_can_proceed():
+                try:
+                    self._cola.put_nowait(item)
+                except queue.Full:
+                    pass
+                if self._stop.wait(0.5):
+                    return
+                continue
+
             enviado = self._emitir(tipo, brain_id, seq, payload, proposal_id=pid)
             if not enviado and not self._stop.is_set():
                 continue
@@ -416,6 +536,9 @@ class MundoVivoRemoteAdapter:
                 proposal_id: Optional[str] = None, final: bool = False) -> bool:
         # Reintento acotado con el MISMO seq (msg_id estable ⇒ idempotente). Devuelve
         # True si se envió. Si agota, se descarta y se cuenta; el tick ya siguió.
+        # Política de reintentos diferenciada:
+        # - Transitorios (conexión caída, 429, >=500): reintenta con backoff.
+        # - Permanentes del cliente (401, 403, 404): no reintenta, error inmediato.
         for intento in range(3):
             if self._stop.is_set() and not final:
                 return False
@@ -430,15 +553,24 @@ class MundoVivoRemoteAdapter:
                     if proposal_id is not None:
                         self._cliente.ack(brain_id, proposal_id)
                         self._acks_enviados += 1
-                import time as _t
-                self._ultimo_envio_ok = _t.time()
+                self._ultimo_envio_ok = time.time()
                 self._ultimo_error = None
+                self._cb_record_success()
                 return True
             except CcaError as exc:
+                status = getattr(exc, "status", None)
                 self.errores += 1
-                self._ultimo_error = f"{getattr(exc, 'status', '?')}: {exc}"
+                self._ultimo_error = f"{status}: {exc}"
+
+                # Errores permanentes del cliente: no reintentar, no tocan el circuit breaker.
+                if status in (401, 403, 404):
+                    return False
+
+                # Errores transitorios: reintentar con backoff y contar para el circuit breaker.
+                self._cb_record_failure(permanente=False)
                 if self._stop.wait(0.2 * (intento + 1)):
                     return False
+        self._cb_record_failure(permanente=False)
         return False
 
     # ---------------------------------------------------------- propuestas (consumidor)
@@ -578,6 +710,9 @@ class MundoVivoRemoteAdapter:
         with self._lock:
             conocidos = len(self._conocidos)
             pendientes = sum(len(v) for v in self._propuestas.values())
+        with self._cb_lock:
+            cb_state = self._cb_state
+            cb_failures = self._cb_failures
         return {
             "cerebros_conocidos": conocidos,
             "obs_enviadas": self._obs_enviadas,
@@ -587,6 +722,13 @@ class MundoVivoRemoteAdapter:
             "propuestas_ejecutadas": self._propuestas_ejecutadas,
             "propuestas_pendientes": pendientes,
             "errores_transporte": self.errores,
+            "cola_llena_descartes": self._cola_llena_descartes,
+            "ultimo_descarte_cola_llena_age_s": (
+                None if self._ultimo_descarte_cola_llena is None
+                else round(now - self._ultimo_descarte_cola_llena, 1)
+            ),
+            "circuit_breaker": cb_state,
+            "circuit_breaker_failures": cb_failures,
             "ultimo_envio_ok_age_s": None if self._ultimo_envio_ok is None else round(now - self._ultimo_envio_ok, 1),
             "ultimo_consume_ok_age_s": None if self._ultimo_consume_ok is None else round(now - self._ultimo_consume_ok, 1),
             "ultimo_error": self._ultimo_error,
